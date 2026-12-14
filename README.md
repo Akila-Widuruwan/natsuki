@@ -292,6 +292,16 @@ BOT_MODE=polling
 Start command on any of these: `python -u bot.py`. Set `SERVE_HEALTH=false` to
 disable it, or `true` to force it on.
 
+**If the host ignores your start command** and insists on `python main.py`, that
+is already covered — `main.py` exists purely as a shim that calls `bot.py`. The
+give-away is an error like
+`can't open file '/app/main.py': [Errno 2] No such file or directory`.
+Do not put logic in `main.py`; it only forwards.
+
+If the next error is `ModuleNotFoundError: No module named 'telegram'`, the host
+is not installing `requirements.txt`. Set the build/install command to
+`pip install -r requirements.txt`.
+
 Webhook mode also works on non-Render hosts — it looks for a public URL in
 `WEBHOOK_URL`, `PUBLIC_URL`, `RENDER_EXTERNAL_URL`, then
 `RAILWAY_PUBLIC_DOMAIN`, and adds `https://` if the platform only gives you a
@@ -454,6 +464,7 @@ test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
+main.py       shim for hosts that insist on running `python main.py`
 render.yaml   Render Blueprint - one-click deploy
 run.bat       start the bot on Windows
 data/         created automatically - database and logs
