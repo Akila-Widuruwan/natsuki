@@ -274,6 +274,30 @@ ALLOWED_CHAT_IDS=-1004345825954
 Everything else has a working default in `config.py`, so you do not need to copy
 your whole `.env`. Do not set `PORT` — Render injects it, and the bot reads it.
 
+### Any other host (Railway, Koyeb, bot panels, a VPS)
+
+The rule that breaks deploys everywhere else: **a polling bot opens no port**, so
+a platform that health-checks a port sees a dead container and kills it — even
+though the bot is working perfectly.
+
+This is handled automatically. If the platform sets a `PORT` environment
+variable, the bot opens `/health` on it **while still polling**. No public URL,
+no webhook, no extra configuration:
+
+```ini
+BOT_MODE=polling
+# SERVE_HEALTH=auto   <- default; on when the platform provides PORT
+```
+
+Start command on any of these: `python -u bot.py`. Set `SERVE_HEALTH=false` to
+disable it, or `true` to force it on.
+
+Webhook mode also works on non-Render hosts — it looks for a public URL in
+`WEBHOOK_URL`, `PUBLIC_URL`, `RENDER_EXTERNAL_URL`, then
+`RAILWAY_PUBLIC_DOMAIN`, and adds `https://` if the platform only gives you a
+bare hostname. Only reach for this if you specifically want webhooks; polling
+plus the health port needs no URL at all and is the simpler option.
+
 ### Stop your local bot first
 
 Telegram allows either polling or a webhook, **not both**. If `run.bat` is still
@@ -402,6 +426,7 @@ needed, 8 scenarios, all should pass.
 | `WEBHOOK_URL` | from `RENDER_EXTERNAL_URL` | public base URL, webhook mode only |
 | `WEBHOOK_PATH` | `/telegram` | path Telegram posts to |
 | `WEBHOOK_SECRET` | derived from the token | signs every webhook request |
+| `SERVE_HEALTH` | `auto` | open `/health` on `$PORT` in polling mode; `auto` = only when a platform supplies `PORT` |
 
 Tuning the personality is done in `persona.py`. All the Sinhala language rules
 live at the top of that file.
@@ -485,6 +510,13 @@ instead of starting half-broken.
 Almost always `ALLOWED_CHAT_IDS`: the values in `.env` do not reach Render. Set
 them in the dashboard under Environment. `/id` works even in a blocked chat, so
 you can always confirm the id.
+
+**Deploy fails, or the app starts then gets killed for "no open port"**
+On a host, the bot must listen on `$PORT`. In webhook mode it does that itself;
+in polling mode it does it automatically whenever the platform provides `PORT`
+(`SERVE_HEALTH=auto`). If the platform does *not* provide `PORT`, set it to
+whatever the panel expects, or set `SERVE_HEALTH=true`. Start command should be
+`python -u bot.py`.
 
 **Sinhala shows as boxes in the console window**
 Cosmetic only — the bot is fine. `run.bat` already switches the console to

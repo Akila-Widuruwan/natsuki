@@ -795,6 +795,11 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 # --------------------------------------------------------------------------
 # Boot
 # --------------------------------------------------------------------------
+# Kept at module scope so the health server task is not garbage collected
+# while it runs alongside polling.
+_health_task: asyncio.Task | None = None
+
+
 async def _post_init(app: Application) -> None:
     me = await app.bot.get_me()
     log.info("logged in as @%s (%s) id=%s", me.username, me.first_name, me.id)
@@ -824,6 +829,29 @@ async def _post_init(app: Application) -> None:
             )
         else:
             log.warning("sticker pack failed to load - stickers disabled this run")
+
+    # Polling mode on a host: open the health port so the platform can see the
+    # process is alive. Without this a perfectly healthy polling bot looks like
+    # a dead deploy to anything that scans $PORT.
+    if config.BOT_MODE != "webhook" and config.health_server_enabled():
+        global _health_task
+        _health_task = asyncio.create_task(_start_health_only())
+        log.info("health port enabled on 0.0.0.0:%d (polling mode)", config.PORT)
+
+
+async def _start_health_only() -> None:
+    """Serve /health next to polling. No webhook route - polling handles that."""
+    runner = web.AppRunner(
+        webserver.build(
+            app=None, path="/unused", secret="", status=_status_blob
+        )
+    )
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", config.PORT).start()
+    try:
+        await asyncio.Event().wait()  # run until the process dies
+    finally:
+        await runner.cleanup()
 
 
 async def _post_shutdown(app: Application) -> None:
@@ -897,7 +925,7 @@ def webhook_url() -> str:
 def _status_blob() -> dict[str, object]:
     """Live numbers for GET /health. Cheap - no network calls."""
     return {
-        "mode": "webhook",
+        "mode": config.BOT_MODE,
         "bot": config.BOT_NAME,
         "keys_ready": len(pool.available()),
         "keys_total": len(pool.keys),

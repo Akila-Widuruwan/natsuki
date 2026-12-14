@@ -52,6 +52,24 @@ def check(label: str, got, want) -> None:
         print(f"  FAIL   {label}\n           got  {got!r}\n           want {want!r}")
 
 
+class Patch:
+    """Temporarily swap config attributes, then put them back."""
+
+    def __init__(self, **kw):
+        self.kw, self.old = kw, {}
+
+    def __enter__(self):
+        for k, v in self.kw.items():
+            self.old[k] = getattr(config, k)
+            setattr(config, k, v)
+        return self
+
+    def __exit__(self, *_):
+        for k, v in self.old.items():
+            setattr(config, k, v)
+        return False
+
+
 def make_client(app) -> TestClient:
     return TestClient(TestServer(webserver.build(
         app=app,
@@ -71,7 +89,7 @@ async def test_routes() -> None:
         body = await r.json()
         check("GET /health -> 200", r.status, 200)
         check("health says ok", body.get("ok"), True)
-        check("health reports mode", body.get("mode"), "webhook")
+        check("health reports mode", body.get("mode"), config.BOT_MODE)
         check("health has keys_ready", "keys_ready" in body, True)
 
         r = await client.get("/")
@@ -144,21 +162,6 @@ async def test_malformed_update() -> None:
 def test_url_and_secret() -> None:
     print("\nURL and secret derivation")
 
-    class Patch:
-        def __init__(self, **kw):
-            self.kw, self.old = kw, {}
-
-        def __enter__(self):
-            for k, v in self.kw.items():
-                self.old[k] = getattr(config, k)
-                setattr(config, k, v)
-            return self
-
-        def __exit__(self, *_):
-            for k, v in self.old.items():
-                setattr(config, k, v)
-            return False
-
     with Patch(WEBHOOK_URL="https://natsuki.onrender.com", WEBHOOK_PATH="/telegram"):
         check(
             "url joins base + path",
@@ -189,6 +192,51 @@ def test_path_normalised() -> None:
     check("config path starts with /", config.WEBHOOK_PATH.startswith("/"), True)
 
 
+def test_public_url_detection() -> None:
+    """The bot must find its public URL on hosts that are not Render."""
+    import os
+
+    print("\npublic URL detection")
+    saved = {k: os.environ.get(k) for k in config._URL_SOURCES}
+    try:
+        for k in config._URL_SOURCES:
+            os.environ.pop(k, None)
+        check("nothing set -> empty", config._public_url(), "")
+
+        os.environ["RENDER_EXTERNAL_URL"] = "https://x.onrender.com/"
+        check("trailing slash trimmed", config._public_url(), "https://x.onrender.com")
+
+        os.environ["WEBHOOK_URL"] = "https://mine.example"
+        check("WEBHOOK_URL wins over platform vars", config._public_url(), "https://mine.example")
+
+        for k in config._URL_SOURCES:
+            os.environ.pop(k, None)
+        os.environ["RAILWAY_PUBLIC_DOMAIN"] = "bot.up.railway.app"
+        check(
+            "bare hostname gets https://",
+            config._public_url(),
+            "https://bot.up.railway.app",
+        )
+    finally:
+        for k in config._URL_SOURCES:
+            os.environ.pop(k, None)
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+def test_health_toggle() -> None:
+    print("\nhealth port toggle (polling mode on a host)")
+    with Patch(SERVE_HEALTH="auto", PORT_FROM_ENV=True):
+        check("auto + platform PORT -> on", config.health_server_enabled(), True)
+    with Patch(SERVE_HEALTH="auto", PORT_FROM_ENV=False):
+        check("auto + no PORT (a PC) -> off", config.health_server_enabled(), False)
+    with Patch(SERVE_HEALTH="false", PORT_FROM_ENV=True):
+        check("explicit off wins", config.health_server_enabled(), False)
+    with Patch(SERVE_HEALTH="true", PORT_FROM_ENV=False):
+        check("explicit on works on a PC too", config.health_server_enabled(), True)
+
+
 async def main_async() -> None:
     await test_routes()
     await test_update_reaches_queue()
@@ -201,6 +249,8 @@ def main() -> int:
     print("=" * 60)
     test_url_and_secret()
     test_path_normalised()
+    test_public_url_detection()
+    test_health_toggle()
     asyncio.run(main_async())
 
     print("\n" + "=" * 60)

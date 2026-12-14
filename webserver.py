@@ -33,7 +33,7 @@ SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 
 def build(
     *,
-    app: Application,
+    app: Application | None,
     path: str,
     secret: str,
     status: Callable[[], dict[str, Any]],
@@ -42,7 +42,8 @@ def build(
     Create the aiohttp application.
 
     `status` is called on every health request so the JSON is always live
-    rather than frozen at boot.
+    rather than frozen at boot. `app` may be None in polling mode, where only
+    /health is served and the webhook route is never reachable.
     """
 
     async def health(_request: web.Request) -> web.Response:
@@ -55,6 +56,9 @@ def build(
         return web.json_response(payload)
 
     async def telegram(request: web.Request) -> web.Response:
+        if app is None:
+            raise web.HTTPNotFound()
+
         # Telegram is the only caller that knows this value. Anyone else gets
         # a 401 and never reaches the queue.
         if secret and request.headers.get(SECRET_HEADER) != secret:

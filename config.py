@@ -96,11 +96,50 @@ BOT_MODE = (os.getenv("BOT_MODE") or "polling").strip().lower()
 # the public HTTPS URL to it.
 PORT = _int("PORT", 10000)
 
+# Did the platform hand us a port? Locally it is normally absent, which is how
+# "auto" below tells "running on a PC" from "running on a host".
+PORT_FROM_ENV = "PORT" in os.environ
+
+# In polling mode, also open the HTTP health port.
+# Many hosts (Render, Railway, Koyeb, Pella-style panels) treat "nothing is
+# listening on $PORT" as a failed deploy and kill the container. A polling bot
+# opens no port at all, so it looks dead even when it is working perfectly.
+# "auto" = on when the platform gave us PORT, off when it did not, so a PC is
+# never affected.
+SERVE_HEALTH = (os.getenv("SERVE_HEALTH") or "auto").strip().lower()
+
+
+def health_server_enabled() -> bool:
+    if SERVE_HEALTH in {"0", "false", "no", "off"}:
+        return False
+    if SERVE_HEALTH in {"1", "true", "yes", "on"}:
+        return True
+    return PORT_FROM_ENV
+
 # Public base URL Telegram should post to. On Render this is set for you as
 # RENDER_EXTERNAL_URL, so you normally leave WEBHOOK_URL empty.
-WEBHOOK_URL = (
-    os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
-).strip().rstrip("/")
+# Tried in order; the first non-empty one wins. Platforms that hand you a bare
+# hostname (no scheme) are normalised to https:// below.
+_URL_SOURCES = (
+    "WEBHOOK_URL",
+    "PUBLIC_URL",
+    "RENDER_EXTERNAL_URL",
+    "RAILWAY_PUBLIC_DOMAIN",
+)
+
+
+def _public_url() -> str:
+    for name in _URL_SOURCES:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            continue
+        if "://" not in raw:
+            raw = "https://" + raw
+        return raw.rstrip("/")
+    return ""
+
+
+WEBHOOK_URL = _public_url()
 
 # Path the webhook listens on. Kept unguessable-ish; the real protection is the
 # secret token below.
