@@ -87,6 +87,9 @@ class FakeClient:
     calls: list[dict] = []
     mode = "ok"          # ok | error | empty
     payload: list = SAMPLE
+    # Optional: q -> list of raw result dicts, for tests that need the site to
+    # answer differently for different queries (e.g. "Season 2" vs "Season 02").
+    router = None
 
     def __init__(self, *args, **kwargs) -> None:
         pass
@@ -103,6 +106,8 @@ class FakeClient:
             raise RuntimeError("connection refused")
         if FakeClient.mode == "empty":
             return FakeResponse({"results": []})
+        if FakeClient.router is not None:
+            return FakeResponse({"results": FakeClient.router((params or {}).get("q", ""))})
         return FakeResponse({"results": FakeClient.payload})
 
 
@@ -110,34 +115,43 @@ def with_fake_site():
     catalog.httpx.AsyncClient = FakeClient  # type: ignore[assignment]
     catalog.clear_cache()
     FakeClient.calls = []
+    FakeClient.router = None
 
 
 # --------------------------------------------------------------------------
 def test_tag_parsing() -> None:
-    print("\n[[site:Title]] tag handling")
+    print("\n[[site:Title]] / [[genre:Action]] tag handling")
 
-    clean, q = catalog.split_tag("[[site:Witch Hat Atelier]]")
-    check("bare tag -> query", q, "Witch Hat Atelier")
+    clean, req = catalog.split_request("[[site:Witch Hat Atelier]]")
+    check("bare tag -> kind site", req.kind, "site")
+    check("bare tag -> query", req.value, "Witch Hat Atelier")
     check("bare tag -> no leftover text", clean, "")
 
-    clean, q = catalog.split_tag("ඉන්නකෝ බලන්නම් 🌸\n[[site:Jujutsu Kaisen]]")
+    clean, req = catalog.split_request("ඉන්නකෝ බලන්නම් 🌸\n[[site:Jujutsu Kaisen]]")
     check("tag with text keeps the text", clean, "ඉන්නකෝ බලන්නම් 🌸")
-    check("tag with text -> query", q, "Jujutsu Kaisen")
+    check("tag with text -> query", req.value, "Jujutsu Kaisen")
 
-    clean, q = catalog.split_tag("[[ anime : Naruto ]]")
-    check("spaces and 'anime' spelling", q, "Naruto")
+    clean, req = catalog.split_request("[[ anime : Naruto ]]")
+    check("spaces and 'anime' spelling", req.value, "Naruto")
+    check("'anime' normalises to site", req.kind, "site")
 
-    clean, q = catalog.split_tag("[[site:Naruto")
-    check("unclosed tag still parsed", q, "Naruto")
+    clean, req = catalog.split_request("[[site:Naruto")
+    check("unclosed tag still parsed", req.value, "Naruto")
     check("unclosed tag never shown", clean, "")
 
-    clean, q = catalog.split_tag("මේකේ tag එකක් නෑ")
-    check("no tag -> None", q, None)
+    clean, req = catalog.split_request("මේකේ tag එකක් නෑ")
+    check("no tag -> None", req, None)
     check("no tag -> text untouched", clean, "මේකේ tag එකක් නෑ")
 
+    # Genre requests
+    clean, req = catalog.split_request("[[genre:Action]]")
+    check("genre tag -> kind genre", req.kind, "genre")
+    check("genre tag -> value", req.value, "Action")
+    check("genre tag -> stripped", clean, "")
+
     # A sticker tag must not be mistaken for a site tag.
-    _, q = catalog.split_tag("හරි 😅 [[sticker:😅]]")
-    check("sticker tag is not a site tag", q, None)
+    _, req = catalog.split_request("හරි 😅 [[sticker:😅]]")
+    check("sticker tag is not a lookup tag", req, None)
 
 
 def test_ranking() -> None:
@@ -453,6 +467,147 @@ async def test_long_caption() -> None:
     check("remainder sent as text", msg.calls[1]["text"], rest)
 
 
+def test_season_helpers() -> None:
+    print("\nseason numbers (the site stores 'Season 02', people type 'Season 2')")
+
+    check("season 2 padded to 02", catalog._pad_season("Jujutsu Kaisen Season 2"),
+          "Jujutsu Kaisen season 02")
+    check("already padded untouched", catalog._pad_season("Jujutsu Kaisen Season 01"),
+          "Jujutsu Kaisen season 01")
+    check("no season -> unchanged", catalog._pad_season("Naruto"), "Naruto")
+
+    base, num = catalog._split_season("Jujutsu Kaisen Season 2")
+    check("base title split off", base, "Jujutsu Kaisen")
+    check("season number parsed", num, 2)
+    check("no season -> None", catalog._split_season("Naruto")[1], None)
+    check("season of a hit", catalog._season_of({"title": "Jujutsu Kaisen Season 02"}), 2)
+    check("season of a hit with none", catalog._season_of({"title": "Your Name"}), None)
+
+
+async def test_season_lookup() -> None:
+    print("\nseason lookups survive the zero-padding gap")
+
+    # The site answers only the zero-padded form - exactly what happens live.
+    def router(q: str):
+        if q.lower() == "jujutsu kaisen season 02":
+            return [{"id": 41, "title": "Jujutsu Kaisen Season 02", "episodes": 23,
+                     "genres": ["Action", "Adventure"]}]
+        return []
+
+    with_fake_site()
+    FakeClient.mode = "ok"
+    FakeClient.router = router
+
+    res = await catalog.lookup("Jujutsu Kaisen Season 2")
+    check("season 2 found via padded retry", res["hit"]["title"], "Jujutsu Kaisen Season 02")
+    check("asked twice (raw, then padded)", len(FakeClient.calls), 2)
+    check("second query was padded", FakeClient.calls[1]["params"]["q"].lower(),
+          "jujutsu kaisen season 02")
+
+    # A season that does not exist, while other seasons do.
+    def router_missing(q: str):
+        if q.lower() == "jujutsu kaisen":
+            return [
+                {"id": 37, "title": "Jujutsu Kaisen Season 01"},
+                {"id": 41, "title": "Jujutsu Kaisen Season 02"},
+            ]
+        return []
+
+    with_fake_site()
+    FakeClient.router = router_missing
+    res = await catalog.lookup("Jujutsu Kaisen Season 5")
+    check("missing season -> no hit", res["hit"], None)
+    check("missing season flagged", res["missing_season"], 5)
+    check("other seasons offered", len(res["others"]), 2)
+    check("others are the real seasons", res["others"][0]["title"], "Jujutsu Kaisen Season 01")
+
+    # Base title search returns season 03 when asked for season 3.
+    def router_exact(q: str):
+        if q.lower() == "foo":
+            return [{"id": 7, "title": "Foo Season 03"}, {"id": 8, "title": "Foo Season 01"}]
+        return []
+
+    with_fake_site()
+    FakeClient.router = router_exact
+    res = await catalog.lookup("Foo Season 3")
+    check("picked the requested season", res["hit"]["title"], "Foo Season 03")
+
+    block = catalog.prompt_block("Jujutsu Kaisen Season 5", {
+        "ok": True, "query": "Jujutsu Kaisen Season 5", "hit": None,
+        "others": [catalog._shape({"id": 37, "title": "Jujutsu Kaisen Season 01"})],
+        "loose": False, "missing_season": 5,
+    })
+    check("block says that season is missing", "Season 5" in block and "NO" in block, True)
+    check("block lists the other seasons", "Jujutsu Kaisen Season 01" in block, True)
+    check("block has no banner claim", "banner" in block.lower(), False)
+
+
+def test_genre_buttons_and_block() -> None:
+    print("\ngenre results, buttons and prompt block")
+
+    items = [
+        catalog._shape({"id": 1, "title": "Alpha", "episodes": 12, "genres": ["Action"]}),
+        catalog._shape({"id": 2, "title": "Beta", "episodes": 24, "genres": ["Action"]}),
+    ]
+    res = {"ok": True, "genre": "Action", "items": items, "loose": []}
+
+    rows = catalog.genre_buttons(res)
+    check("one button per anime", len(rows), 2)
+    check("button points at the anime", rows[0][0][1].endswith("/anime/1"), True)
+    check("button label has the title", "Alpha" in rows[0][0][0], True)
+    check("no items -> site button", len(catalog.genre_buttons(
+        {"ok": True, "genre": "X", "items": [], "loose": []})), 1)
+    check("failed lookup -> no buttons", catalog.genre_buttons({"ok": False, "items": []}), [])
+
+    block = catalog.genre_prompt_block("Action", res)
+    check("block lists the titles", "Alpha" in block and "Beta" in block, True)
+    check("block gives episode counts", "12 eps" in block, True)
+    check("block tells her not to paste urls", "do NOT paste" in block, True)
+    check("block forbids another tag", "do NOT write another" in block, True)
+
+    empty = {"ok": True, "genre": "Mecha", "items": [], "loose": []}
+    block = catalog.genre_prompt_block("Mecha", empty)
+    check("empty genre says nothing tagged", "nothing is tagged" in block, True)
+    check("empty genre suggests requesting", "request" in block.lower(), True)
+
+    failed = catalog.genre_prompt_block("Action", {"ok": False, "genre": "Action",
+                                                   "items": [], "loose": []})
+    check("unreachable is not 'none exist'", "could not be reached" in failed, True)
+    check("unreachable forbids a verdict", "do NOT claim" in failed, True)
+
+
+async def test_by_genre_filters() -> None:
+    print("\nby_genre keeps only anime actually tagged with the genre")
+
+    def router(q: str):
+        return [
+            {"id": 1, "title": "Action One", "genres": ["Action", "Adventure"]},
+            {"id": 2, "title": "Comedy One", "genres": ["Comedy"]},
+            {"id": 3, "title": "Action Two", "genres": ["action"]},
+        ]
+
+    with_fake_site()
+    FakeClient.mode = "ok"
+    FakeClient.router = router
+    res = await catalog.by_genre("Action")
+    titles = [i["title"] for i in res["items"]]
+    check("only tagged anime kept", titles, ["Action One", "Action Two"])
+    check("comedy dropped", "Comedy One" in titles, False)
+    check("loose empty when tagged found", res["loose"], [])
+
+    # Nothing tagged: report the loose description matches separately.
+    with_fake_site()
+    FakeClient.router = lambda q: [{"id": 4, "title": "Something", "genres": ["Drama"]}]
+    res = await catalog.by_genre("Isekai")
+    check("no tagged matches -> empty items", res["items"], [])
+    check("loose kept aside", len(res["loose"]), 1)
+
+    with_fake_site()
+    FakeClient.mode = "error"
+    res = await catalog.by_genre("Action")
+    check("unreachable -> ok False", res["ok"], False)
+
+
 def main() -> None:
     test_tag_parsing()
     test_ranking()
@@ -464,11 +619,15 @@ def main() -> None:
     test_strip_links()
     test_keyboard()
     test_loading_text()
+    test_season_helpers()
+    test_genre_buttons_and_block()
     asyncio.run(test_search_ok_and_cache())
     asyncio.run(test_search_failure_is_not_empty())
     asyncio.run(test_lookup_outcomes())
     asyncio.run(test_banner_send())
     asyncio.run(test_long_caption())
+    asyncio.run(test_season_lookup())
+    asyncio.run(test_by_genre_filters())
 
     print(f"\n{_passed} passed, {_failed} failed")
     if _failed:

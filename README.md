@@ -7,6 +7,8 @@ A Sinhala-speaking Telegram chat bot for the **AniLanka Community** anime group.
 - **Welcomes new group members** with a cute Sinhala greeting
 - **Sends Lucky Star stickers** when she feels expressive, not on every message
 - **Helps with the AniLanka website** — how to watch, request, save, sign in
+- **Knows the real catalogue** — which anime is on the site, which seasons, and
+  what is tagged under a genre, with the page link as a tappable button
 - **Rotates Gemini API keys automatically** — when one runs out, dies, or gets
   rate-limited, the next one takes over mid-request
 - **Falls back across models** if one is retired or unavailable
@@ -66,6 +68,41 @@ and hands her the real result, and she answers from that. Only questions about
 a specific title pay for the second call; everything else is unchanged. The
 links ride on the inline keyboard, so the model cannot drop or misspell them —
 the same URLs are stripped from her text so they are not shown twice.
+
+### Seasons
+
+She asks the site for the **whole title, season included** — not just the name:
+
+> **you:** Jujutsu Kaisen Season 2 site eke thiyenawada?
+> **නෙතුකි:** *[banner]* අම්මෝ ඔව්, Jujutsu Kaisen Season 2 එක නම් site එකේ
+> තියෙනවා! episodes 23ක් තියෙන 2023 ආපු නියම anime එකක් 🌸
+> **🎬 Anime එක බලන්න** → `/anime/41`
+
+Two wrinkles the site forces on us:
+
+- **`Season 2` vs `Season 02`.** The catalogue stores zero-padded seasons, and
+  `/api/search` is a plain substring filter, so `Season 2` matches nothing. The
+  lookup retries `Season 02`, so both spellings work.
+- **The season is not there.** Asking for `Season 5` when the site has `Season
+  01`, `Season 03` and the movie no longer collapses into a flat "not found".
+  She says that season is missing, lists the seasons that *do* exist, and gives
+  each one its own 🎬 button — plus 🔍 search and 📝 Request.
+
+### Genres
+
+> **you:** site eke romance anime monawada thiyenne?
+> **නෙතුකි:** site එකේ romance anime නම් කීපයක්ම තියෙනවා. "Your Name", "My Teen
+> Romantic Comedy SNAFU TOO!" වගේම "Mysterious Girlfriend X" වගේ ලස්සන ඒවා
+> බලන්න පුළුවන් හොඳේ 🌸
+> **🎬 Your Name** · **🎬 Mysterious Girlfriend X** · **🎬 …**
+
+The site's search matches the description text too, so a genre search returns
+titles that merely *mention* the word. The lookup therefore re-checks each
+hit's real `genres` array and only keeps true matches — a genre answer never
+lists an anime that is not actually tagged with it. Up to five 🎬 buttons open
+the anime pages. If nothing is tagged, she says so and points at 📝 Request
+instead of padding the list with loose matches. Genres are matched in English
+(`Action`, `Romance`, `Slice of Life`), whatever language the question is in.
 
 **Stays in Sinhala.** Gemini sometimes leaks a word of another language into a
 Sinhala reply (Hebrew `אה`, Vietnamese `bận`, stray Japanese kana). A scrubber

@@ -35,14 +35,61 @@ class FakeUser:
         self.first_name = "Tester"
 
 
+class _Sent:
+    """Stands in for the message Telegram returns from reply_text."""
+
+    def __init__(self, out: list[str], text: str, buttons: list[tuple[str, str]]) -> None:
+        self._out = out
+        self._buttons = buttons
+        self._out.append(text)
+
+    async def edit_text(self, text: str, **kwargs) -> None:
+        # Mirrors the real flow: the placeholder becomes the answer in place.
+        if self._out:
+            self._out[-1] = text
+        _collect_buttons(kwargs, self._buttons)
+
+    async def delete(self) -> None:
+        if self._out:
+            self._out.pop()
+
+
+def _collect_buttons(kwargs: dict, into: list[tuple[str, str]]) -> None:
+    """Pull (label, url) pairs out of an InlineKeyboardMarkup, if present."""
+    markup = kwargs.get("reply_markup")
+    rows = getattr(markup, "inline_keyboard", None) or []
+    into.clear()
+    for row in rows:
+        for btn in row:
+            url = getattr(btn, "url", None)
+            if url:
+                into.append((getattr(btn, "text", ""), url))
+
+
 class FakeMessage:
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.buttons: list[tuple[str, str]] = []
         self.reply_to_message = None
         self.entities = []
 
-    async def reply_text(self, text: str, **_kwargs) -> None:
-        self.sent.append(text)
+    async def reply_text(self, text: str, **kwargs) -> _Sent:
+        _collect_buttons(kwargs, self.buttons)
+        return _Sent(self.sent, text, self.buttons)
+
+    async def reply_photo(self, photo, caption=None, **kwargs) -> None:
+        # The real bot sends a banner with the reply as its caption.
+        _collect_buttons(kwargs, self.buttons)
+        self.sent.append(f"[banner] {caption or ''}")
+
+    async def edit_text(self, text: str, **kwargs) -> None:
+        if self.sent:
+            self.sent[-1] = text
+        _collect_buttons(kwargs, self.buttons)
+
+    async def delete(self) -> None:
+        self.sent.clear()
+        self.buttons.clear()
 
 
 class FakeUpdate:
@@ -54,6 +101,7 @@ class FakeUpdate:
 
 async def say(update: FakeUpdate, prompt: str, label: str) -> None:
     update.effective_message.sent.clear()
+    update.effective_message.buttons.clear()
     # Bypass the anti-spam gate so the test can fire several prompts quickly.
     bot._user_last.clear()
     bot._chat_last.clear()
@@ -61,6 +109,8 @@ async def say(update: FakeUpdate, prompt: str, label: str) -> None:
     out = "\n".join(update.effective_message.sent) or "(no reply)"
     print(f"\n  you  > {prompt}")
     print(f"  nethu> {out}")
+    for label_text, url in update.effective_message.buttons:
+        print(f"  [btn] {label_text} -> {url}")
 
 
 async def main() -> int:

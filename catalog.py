@@ -21,6 +21,7 @@ import difflib
 import logging
 import re
 import time
+from typing import NamedTuple
 from urllib.parse import quote
 
 import httpx
@@ -46,17 +47,49 @@ REQUEST_TIMEOUT = 8.0
 _CACHE: dict[str, tuple[float, list[dict] | None]] = {}
 
 # The model asks for a lookup by writing this on its own line.
+#   [[site:Title]]   -> is this anime on the site?
+#   [[genre:Action]] -> which anime of this genre are on the site?
 TAG_RE = re.compile(
-    r"\[\[\s*(?:site|anime)\s*[:：]\s*([^\]\n]{1,80})\s*\]{0,2}",
+    r"\[\[\s*(site|anime|genre)\s*[:：]\s*([^\]\n]{1,80})\s*\]{0,2}",
     re.IGNORECASE,
 )
 
+
+class Request(NamedTuple):
+    kind: str   # "site" or "genre"
+    value: str
+
+
 # Fields worth keeping from the API response. The full payload carries long
-# Sinhala synopses and image URLs we have no use for.
+# Sinhala synopses we have no use for; genres are kept so a genre answer can be
+# filtered on the real label instead of trusting a description match.
 _KEEP = (
     "id", "title", "romaji", "episodes", "format",
-    "seasonYear", "status", "averageScore", "isDub", "quality",
+    "seasonYear", "status", "averageScore", "isDub", "quality", "genres",
 )
+
+# "Season 2" typed by a human vs "Season 02" stored on the site. The site's
+# search is a plain substring match, so without this a season request finds
+# nothing at all.
+_SEASON_RE = re.compile(r"\bseason\s*(\d{1,2})\b", re.IGNORECASE)
+
+
+def _pad_season(query: str) -> str:
+    return _SEASON_RE.sub(lambda m: f"season {int(m.group(1)):02d}", query)
+
+
+def _split_season(query: str) -> tuple[str, int | None]:
+    """'Jujutsu Kaisen Season 2' -> ('Jujutsu Kaisen', 2)"""
+    match = _SEASON_RE.search(query)
+    if not match:
+        return query, None
+    base = f"{query[:match.start()]} {query[match.end():]}".strip()
+    return base, int(match.group(1))
+
+
+def _season_of(hit: dict) -> int | None:
+    match = _SEASON_RE.search(hit.get("title") or "")
+    return int(match.group(1)) if match else None
 
 
 def _norm(text: str) -> str:
@@ -74,23 +107,26 @@ def search_url(query: str) -> str:
 # --------------------------------------------------------------------------
 # Tag handling
 # --------------------------------------------------------------------------
-def split_tag(text: str) -> tuple[str, str | None]:
+def split_request(text: str) -> tuple[str, Request | None]:
     """
-    Pull a `[[site:Title]]` request out of a reply.
+    Pull a `[[site:Title]]` or `[[genre:Action]]` request out of a reply.
 
-    Returns (clean_text, query_or_None). Mirrors stickers.split_tag: a tag the
-    model forgot to close is still removed so it can never reach the chat.
+    Returns (clean_text, Request or None). Mirrors stickers.split_tag: a tag
+    the model forgot to close is still removed so it can never reach the chat.
     """
     if not text:
         return text, None
 
     match = TAG_RE.search(text)
-    query = match.group(1).strip() if match else None
+    request = None
+    if match:
+        kind = match.group(1).lower()
+        request = Request("site" if kind == "anime" else kind, match.group(2).strip())
 
     clean = TAG_RE.sub("", text) if match else text
-    clean = re.sub(r"\[\[\s*(?:site|anime)[^\n]*", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\[\[\s*(?:site|anime|genre)[^\n]*", "", clean, flags=re.IGNORECASE)
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
-    return clean, (query or None)
+    return clean, request
 
 
 # --------------------------------------------------------------------------
@@ -105,6 +141,9 @@ def _shape(item: dict) -> dict:
     hit["image"] = str(
         item.get("bannerImage") or item.get("coverImage") or ""
     ).strip()
+    hit["genres"] = [
+        str(g).strip() for g in (item.get("genres") or []) if str(g).strip()
+    ]
     return hit
 
 
@@ -212,9 +251,41 @@ async def lookup(query: str) -> dict:
     `ok` is False only when the site could not be reached - which is a
     different answer from "not on the site" and must be worded differently.
     """
+    failed = {"ok": False, "query": query, "hit": None, "others": [], "loose": False}
+
     hits = await search(query)
     if hits is None:
-        return {"ok": False, "query": query, "hit": None, "others": [], "loose": False}
+        return failed
+
+    # "Season 2" vs the site's "Season 02". The site search is a literal
+    # substring match, so without this a season request finds nothing.
+    if not hits:
+        padded = _pad_season(query)
+        if padded != query:
+            hits = await search(padded)
+            if hits is None:
+                return failed
+
+    # Still nothing: the exact season may simply not exist. Look up the base
+    # title so we can say which seasons DO exist instead of a flat "no".
+    if not hits:
+        base, season = _split_season(query)
+        if base and season is not None:
+            base_hits = await search(base)
+            if base_hits is None:
+                return failed
+            same_season = [h for h in base_hits if _season_of(h) == season]
+            if same_season:
+                hits = same_season
+            elif base_hits:
+                return {
+                    "ok": True,
+                    "query": query,
+                    "hit": None,
+                    "others": base_hits[:3],
+                    "loose": False,
+                    "missing_season": season,
+                }
 
     hit, others = pick(query, hits)
     score = _score(query, hit) if hit else 0.0
@@ -226,6 +297,35 @@ async def lookup(query: str) -> dict:
         # A weak score means the site matched on a description word rather
         # than the title, so the model should not state it as a certainty.
         "loose": bool(hit) and score < 0.6,
+    }
+
+
+async def by_genre(genre: str) -> dict:
+    """
+    Anime on the site in one genre.
+
+    The site's search matches the word against title, romaji, description AND
+    genres, so hits are filtered to those actually tagged with the genre -
+    otherwise "romance" would return anything whose synopsis mentions the word.
+    """
+    failed = {"ok": False, "genre": genre, "items": [], "loose": []}
+
+    hits = await search(genre, limit=8)
+    if hits is None:
+        return failed
+
+    wanted = _norm(genre)
+    tagged = [
+        h for h in hits
+        if wanted and any(_norm(g) == wanted for g in h.get("genres") or [])
+    ]
+    return {
+        "ok": True,
+        "genre": genre,
+        "items": tagged,
+        # Hits that matched only the description - shown as "not a genre here"
+        # rather than passed off as the genre.
+        "loose": [] if tagged else hits[:3],
     }
 
 
@@ -241,6 +341,11 @@ def ensure_link(text: str, hit: dict | None) -> str:
     if hit["url"] in text:
         return text
     return f"{text}\n{hit['url']}".strip()
+
+
+def _short(title: str, limit: int = 28) -> str:
+    """Button labels must stay readable on a phone."""
+    return title if len(title) <= limit else title[: limit - 1].rstrip() + "…"
 
 
 def buttons_for(result: dict | None) -> list[list[tuple[str, str]]]:
@@ -260,19 +365,34 @@ def buttons_for(result: dict | None) -> list[list[tuple[str, str]]]:
         return [[("🔍 Site එකේ search කරන්න", search_url(query))]]
 
     hit = result.get("hit")
+    others = result.get("others") or []
+
     if not hit:
-        return [[
+        rows = [[(f"🎬 {_short(o['title'])}", o["url"])] for o in others[:3]]
+        rows.append([
             ("🔍 Site එකේ search කරන්න", search_url(query)),
             ("📝 Request කරන්න", REQUEST_URL),
-        ]]
+        ])
+        return rows
 
-    rows: list[list[tuple[str, str]]] = [[("🎬 Anime එක බලන්න", hit["url"])]]
+    rows = [[("🎬 Anime එක බලන්න", hit["url"])]]
     # Other seasons / movies that matched are one tap away instead of a search.
-    for other in (result.get("others") or [])[:3]:
-        title = other["title"]
-        label = title if len(title) <= 28 else title[:27].rstrip() + "…"
-        rows.append([(f"🎬 {label}", other["url"])])
+    for other in others[:3]:
+        rows.append([(f"🎬 {_short(other['title'])}", other["url"])])
     return rows
+
+
+def genre_buttons(result: dict | None) -> list[list[tuple[str, str]]]:
+    """One button per anime found for a genre."""
+    if not result or not result.get("ok"):
+        return []
+    items = result.get("items") or []
+    if not items:
+        return [[("🔍 Site එකේ බලන්න", SITE_URL)]]
+    return [
+        [(f"🎬 {_short(item['title'])}", item["url"])]
+        for item in items[:5]
+    ]
 
 
 def strip_links(text: str, urls: list[str]) -> str:
@@ -315,6 +435,23 @@ def prompt_block(query: str, result: dict) -> str:
         )
         lines.append(f"Search page: {search_url(query)}")
         lines.append("Do NOT say whether the title is or is not on the site.")
+    elif not result.get("hit") and result.get("missing_season"):
+        season = result["missing_season"]
+        lines.append(f"ON THE SITE: NO - Season {season} of this anime is not there.")
+        others = result.get("others") or []
+        if others:
+            lines.append("These related titles ARE on the site (each has a button):")
+            for other in others:
+                lines.append(f"  - {other['title']} -> {other['url']}")
+            lines.append(
+                f"Tell the user Season {season} is not on the site right now, but "
+                "these other seasons/parts ARE - name them. Their buttons are "
+                "attached, so do NOT paste the URLs into your text."
+            )
+        else:
+            lines.append(
+                f"Tell the user Season {season} is not on the site right now, gently."
+            )
     elif not result.get("hit"):
         lines.append("ON THE SITE: NO - nothing in the catalogue matches this title.")
         lines.append(f"Search page: {search_url(query)}")
@@ -368,5 +505,59 @@ def prompt_block(query: str, result: dict) -> str:
         )
 
     lines.append("The lookup is already done - do NOT write another [[site:...]] tag.")
+    lines.append("Answer in Sinhala, in character, short and cute.")
+    return "\n".join(lines)
+
+
+def genre_prompt_block(genre: str, result: dict) -> str:
+    """
+    The second-pass prompt addition for a genre listing. Written in English
+    for precision; the persona already instructs the model to answer in Sinhala.
+    """
+    lines = ["", "=== GENRE LOOKUP RESULT (live, just now) ==="]
+    lines.append(f'Genre asked about: "{genre}"')
+
+    if not result.get("ok"):
+        lines.append("The site search could not be reached just now.")
+        lines.append(
+            "Tell the user you could not check at the moment - do NOT claim there "
+            "are no anime of that genre."
+        )
+    else:
+        items = result.get("items") or []
+        if items:
+            lines.append(f"Anime on AniLanka tagged '{genre}' ({len(items)} found):")
+            for i, item in enumerate(items, 1):
+                facts = []
+                if item.get("episodes"):
+                    facts.append(f"{item['episodes']} eps")
+                if item.get("seasonYear"):
+                    facts.append(str(item["seasonYear"]))
+                suffix = f" ({', '.join(facts)})" if facts else ""
+                lines.append(f"  {i}. {item['title']}{suffix} -> {item['url']}")
+            lines.append(
+                "Tell the user these are on the site in this genre. Name 3-5 of "
+                "them naturally, as a chat message - not a numbered list. Buttons "
+                "with their pages are attached, so do NOT paste the URLs into "
+                "your text. If there are only one or two, say that is all there "
+                "is right now."
+            )
+        else:
+            loose = result.get("loose") or []
+            lines.append(f"ON THE SITE: nothing is tagged '{genre}' right now.")
+            if loose:
+                lines.append(
+                    "These matched the word but are NOT tagged with that genre "
+                    "(do not present them as this genre):"
+                )
+                for item in loose:
+                    lines.append(f"  - {item['title']}")
+            lines.append(
+                "Tell the user there are no anime of that genre on the site yet, "
+                "and that they can request one on the request page. Do not invent "
+                "titles."
+            )
+
+    lines.append("The lookup is already done - do NOT write another [[...]] tag.")
     lines.append("Answer in Sinhala, in character, short and cute.")
     return "\n".join(lines)

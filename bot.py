@@ -650,34 +650,48 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         )
         text = _tidy(text)
 
-        # [[site:Title]] means she is asking for a real catalogue lookup.
-        # She cannot see the site, so we search it and let her answer again
-        # with the live result in front of her. Only questions about specific
-        # titles pay for this second call.
-        text, site_query = catalog.split_tag(text)
+        # [[site:Title]] means she is asking for a real catalogue lookup, and
+        # [[genre:Action]] for a genre listing. She cannot see the site, so we
+        # search it and let her answer again with the live result in front of
+        # her. Only these questions pay for this second call.
+        text, request = catalog.split_request(text)
         lookup = None
-        if site_query:
+        buttons: list[list[tuple[str, str]]] = []
+        if request:
             # Answer instantly with a placeholder - the lookup plus the second
             # generation take a few seconds and silence looks like a dud.
             loading = await _send_loading(msg)
             if loading is not None:
                 spinner = asyncio.create_task(_spin_loading(loading, spin_stop))
             try:
-                lookup = await catalog.lookup(site_query)
-                log.info(
-                    "site lookup q=%r ok=%s hit=%s",
-                    site_query,
-                    lookup["ok"],
-                    (lookup["hit"] or {}).get("title"),
-                )
+                if request.kind == "genre":
+                    genre = await catalog.by_genre(request.value)
+                    log.info(
+                        "genre lookup genre=%r ok=%s items=%d",
+                        request.value,
+                        genre["ok"],
+                        len(genre.get("items") or []),
+                    )
+                    block = catalog.genre_prompt_block(request.value, genre)
+                    buttons = catalog.genre_buttons(genre)
+                else:
+                    lookup = await catalog.lookup(request.value)
+                    log.info(
+                        "site lookup q=%r ok=%s hit=%s",
+                        request.value,
+                        lookup["ok"],
+                        (lookup["hit"] or {}).get("title"),
+                    )
+                    block = catalog.prompt_block(request.value, lookup)
+                    buttons = catalog.buttons_for(lookup)
                 text = await gemini.generate(
-                    system=system + catalog.prompt_block(site_query, lookup),
+                    system=system + block,
                     history=history,
                     user_text=prompt[:4000],
                 )
                 text = _tidy(text)
                 # She was told not to, but strip a repeated tag just in case.
-                text, _ = catalog.split_tag(text)
+                text, _ = catalog.split_request(text)
             finally:
                 await _stop_spinner(spinner, spin_stop)
                 spinner = None
@@ -687,7 +701,6 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
 
         # Links ride on the keyboard, where the model cannot drop or misspell
         # them. Drop the same URLs from the text so they are not shown twice.
-        buttons = catalog.buttons_for(lookup)
         if buttons:
             text = catalog.strip_links(
                 text, [url for row in buttons for _, url in row]
