@@ -733,7 +733,8 @@ async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         update.effective_message,
         f"මම ඉන්නවා! 🌸\n"
         f"keys ready: {ready}/{len(pool.keys)}\n"
-        f"last model: {gemini.last_model_used or '-'}",
+        f"last model: {gemini.last_model_used or '-'}\n"
+        f"version: {config.BOT_VERSION}",
     )
 
 
@@ -750,6 +751,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"requests today: {used}/{cap} ({pct:.0f}%)",
         f"models: {', '.join(config.MODELS)}",
         f"group mode: {config.GROUP_MODE}",
+        f"version: {config.BOT_VERSION}",
+        f"triggers: {', '.join(config.TRIGGER_WORDS)}",
     ]
     try:
         await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
@@ -833,6 +836,7 @@ async def _post_init(app: Application) -> None:
     log.info("models: %s", " -> ".join(config.MODELS))
     log.info("keys: %d | capacity: %d req/day", len(pool.keys), pool.capacity())
     log.info("group mode: %s", config.GROUP_MODE)
+    log.info("version: %s | triggers: %s", config.BOT_VERSION, ", ".join(config.TRIGGER_WORDS))
     if config.ALLOWED_CHAT_IDS:
         log.info(
             "locked to %d chat(s): %s",
@@ -1097,6 +1101,7 @@ def main() -> int:
     models    : {', '.join(config.MODELS)}
     capacity  : ~{len(config.API_KEYS) * config.DAILY_LIMIT_PER_KEY} replies/day
     group mode: {config.GROUP_MODE}
+    triggers  : {', '.join(config.TRIGGER_WORDS)}
     welcome   : {'on' if config.WELCOME_ENABLED else 'off'}
     stickers  : {'on - ' + config.STICKER_PACK if config.STICKERS_ENABLED else 'off'}
     chats     : {', '.join(str(c) for c in sorted(config.ALLOWED_CHAT_IDS)) or 'any chat'}

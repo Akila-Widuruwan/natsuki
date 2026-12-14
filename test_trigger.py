@@ -18,8 +18,17 @@ around them.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import bot
 import config
+
+HERE = Path(__file__).resolve().parent
+CORE = ("natsuki", "nethuki", "nethukii", "නෙතුකි", "නට්සුකි")
 
 _passed = 0
 _failed = 0
@@ -137,12 +146,45 @@ def test_name_prefix() -> None:
     check("mid-sentence colon kept", bot._NAME_PREFIX.sub("", body), body)
 
 
+def test_env_cannot_remove_core_names() -> None:
+    print("\na TRIGGER_WORDS value can add names but never remove the core ones")
+
+    def load(value: str) -> list[str]:
+        env = dict(os.environ, TRIGGER_WORDS=value)
+        out = subprocess.run(
+            [sys.executable, "-c", "import config, json; print(json.dumps(config.TRIGGER_WORDS))"],
+            cwd=str(HERE),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    # The exact situation on the hosted copy: an old list that only knows
+    # "natsuki" in Latin. The romanised names must survive it anyway.
+    got = load("natsuki,නෙතුකි,නට්සුකි")
+    check("stale env: nethuki still active", "nethuki" in got, True)
+    check("stale env: nethukii still active", "nethukii" in got, True)
+    check("stale env: sinhala still active", "නෙතුකි" in got, True)
+
+    # Empty value: the optional extras go, the core stays.
+    got = load("")
+    check("empty env keeps the core names", set(CORE) <= set(got), True)
+    check("empty env drops the optional 'nethu'", "nethu" in got, False)
+
+    # A custom name is still honoured - the setting is additive, not ignored.
+    got = load("nekobasu")
+    check("extra name honoured", "nekobasu" in got, True)
+    check("extra name does not replace core", "nethuki" in got, True)
+
+
 def main() -> None:
     test_config_loaded()
     test_should_fire()
     test_should_not_fire()
     test_strip_trigger()
     test_name_prefix()
+    test_env_cannot_remove_core_names()
 
     print(f"\n{_passed} passed, {_failed} failed")
     if _failed:

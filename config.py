@@ -164,6 +164,11 @@ COMMUNITY = (os.getenv("COMMUNITY") or "AniLanka Community").strip()
 BOT_NAME = (os.getenv("BOT_NAME") or "Natsuki").strip()
 BOT_NAME_SI = (os.getenv("BOT_NAME_SI") or "නෙතුකි").strip()
 
+# Bumped when behaviour changes, so /ping can tell you which copy is running.
+# Useful when the same bot lives on a PC and a host and you are not sure which
+# one answered.
+BOT_VERSION = "1.2"
+
 # Greet people who join a group.
 WELCOME_ENABLED = (os.getenv("WELCOME_ENABLED") or "true").strip().lower() not in {
     "0",
@@ -193,17 +198,30 @@ STICKER_COOLDOWN = _float("STICKER_COOLDOWN", 60.0)
 # "always"  -> answer every message in groups (needs privacy mode disabled)
 GROUP_MODE = (os.getenv("GROUP_MODE") or "mention").strip().lower()
 
-# Words that wake the bot up in a group, case-insensitive.
-# Romanised spellings are included because members type "nethuki" far more
-# often than the Sinhala script. A repeated final letter is handled in bot.py,
-# so "nethukii"/"nethukiii" match without being listed.
-TRIGGER_WORDS = [
-    w.lower()
-    for w in _csv(
-        "TRIGGER_WORDS",
-        "natsuki,nethuki,nethukii,nethu,නෙතුකි,නට්සුකි",
-    )
-]
+# Names she always answers to, in both scripts.
+#
+# These are compiled in on purpose. TRIGGER_WORDS below is *added* to this list,
+# never a replacement for it: an old .env or a stale panel variable must not be
+# able to stop her answering to her own name. That exact drift is what made the
+# hosted copy ignore "nethuki" while the local one worked.
+CORE_TRIGGERS = ("natsuki", "nethuki", "nethukii", "නෙතුකි", "නට්සුකි")
+
+
+def _dedupe(words: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for w in words:
+        key = w.lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+# Extra names you want her to answer to, case-insensitive. Purely additive -
+# see CORE_TRIGGERS. A repeated final letter is handled in bot.py, so
+# "nethukiii" matches without being listed anywhere.
+TRIGGER_WORDS = _dedupe([*CORE_TRIGGERS, *_csv("TRIGGER_WORDS", "nethu")])
 
 # How many past messages (user + bot) to keep as context per chat.
 MAX_HISTORY_MESSAGES = _int("MAX_HISTORY_MESSAGES", 16)

@@ -155,10 +155,19 @@ The bot answers when someone:
 - **calls its name** — `නෙතුකි, anime recommendation එකක් දෙන්න`
 - **calls its name in Latin letters** — `nethuki`, `nethukii`, `nethu`
 
-Either script works. A stretched ending is fine too: `nethukiii` matches
-without being listed. The name has to stand on its own, so `nethuwa`
-("without") and `anethuki` do **not** wake her up — that is deliberate, since a
-false trigger costs a real API call.
+Those five — `natsuki`, `nethuki`, `nethukii`, `නෙතුකි`, `නට්සුකි` — are
+built into `CORE_TRIGGERS` in `config.py` and cannot be switched off. A
+`TRIGGER_WORDS` value in `.env` or a panel variable only **adds** to them.
+That is deliberate: a stale env var silently disabling her own name is a real
+failure mode, and it is hard to spot from outside.
+
+A stretched ending works too: `nethukiii` matches without being listed. The
+name has to stand on its own, so `nethuwa` ("without") and `anethuki` do **not**
+wake her up — a false trigger costs a real API call.
+
+Check what is actually loaded with `/stats` (admins) — it prints the trigger
+list and `version`. `/ping` prints the version, so you can tell which copy
+answered when the bot runs on both a PC and a host.
 
 This is `GROUP_MODE=mention`, the default. Telegram's privacy mode is already
 on for this bot, which is exactly what mention mode needs.
@@ -432,7 +441,7 @@ needed, 8 scenarios, all should pass.
 | `STICKER_PACK` | `luckystarnicole` | pack name from `t.me/addstickers/<name>` |
 | `STICKER_COOLDOWN` | `60` | seconds between unprompted stickers per chat |
 | `GROUP_MODE` | `mention` | or `always` |
-| `TRIGGER_WORDS` | `natsuki,nethuki,nethukii,nethu,නෙතුකි,නට්සුකි` | names that wake it up |
+| `TRIGGER_WORDS` | `nethu` | **extra** names, added to the built-in ones |
 | `MAX_HISTORY_MESSAGES` | `16` | context kept per chat |
 | `USER_COOLDOWN` | `6` | seconds between one person's requests |
 | `CHAT_COOLDOWN` | `1.5` | seconds between answers in a chat |
