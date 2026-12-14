@@ -395,6 +395,55 @@ def genre_buttons(result: dict | None) -> list[list[tuple[str, str]]]:
     ]
 
 
+def fallback_text(kind: str, value: str, result: dict | None) -> str:
+    """
+    A ready-made Sinhala answer built from the lookup data, used when the model
+    returns nothing on the second pass (an empty Gemini reply used to surface as
+    "හ්ම්ම්... ඒකට මට හරියට උත්තරයක් හිතාගන්න බැරි උනා"). The lookup has already
+    succeeded, so the facts and buttons are known - no reason to give up.
+
+    Same voice as the persona: no slang, one soft ending at most.
+    """
+    result = result or {}
+    if kind == "genre":
+        genre = result.get("genre") or value
+        if not result.get("ok"):
+            return "අනේ මට දැන් site එක බලාගන්න බැරි වුණා 😅 ටිකකින් ආයේ ඇහුවද?"
+        items = result.get("items") or []
+        if items:
+            return (
+                f"site එකේ {genre} anime {len(items)}ක් තියෙනවා 🌸 "
+                "පහළ බටන් වලින් බලාගන්න හොඳේ!"
+            )
+        return (
+            f"site එකේ {genre} anime නම් තාම නැහැ 🌸 "
+            "ඕන එකක් request page එකෙන් request කරන්න පුළුවන්."
+        )
+
+    if not result.get("ok"):
+        return "අනේ මට දැන් site එක බලාගන්න බැරි වුණා 😅 ටිකකින් ආයේ ඇහුවද?"
+
+    hit = result.get("hit")
+    if hit:
+        return (
+            f"ඔව්, {hit['title']} එක නම් site එකේ තියෙනවා! 🌸 "
+            "පහළ බටන් එකෙන් බලාගන්න හොඳේ!"
+        )
+
+    query = result.get("query") or value
+    others = result.get("others") or []
+    if others:
+        titles = ", ".join(o["title"] for o in others[:3])
+        return (
+            f"අනේ {query} එක නම් තාම site එකේ නැහැ. "
+            f"ඒත් {titles} ටික නම් තියෙනවා හොඳේ 🌸"
+        )
+    return (
+        f"අනේ {query} එක නම් site එකේ නැහැ 🌸 "
+        "request page එකෙන් request කරන්න පුළුවන්."
+    )
+
+
 def strip_links(text: str, urls: list[str]) -> str:
     """
     Remove URLs that are now carried by buttons, so the link is not shown twice.

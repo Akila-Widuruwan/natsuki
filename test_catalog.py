@@ -608,6 +608,51 @@ async def test_by_genre_filters() -> None:
     check("unreachable -> ok False", res["ok"], False)
 
 
+def test_fallback_text() -> None:
+    print("\nfallback_text: a built-in Sinhala answer when the model returns nothing")
+
+    genre_hit = {
+        "ok": True, "genre": "Romance",
+        "items": [{"title": "Your Name"}, {"title": "Hyouka"}],
+    }
+    t = catalog.fallback_text("genre", "Romance", genre_hit)
+    check("genre names the genre", "Romance" in t, True)
+    check("genre gives the count", "2" in t, True)
+    check("genre is Sinhala", any("\u0d80" <= ch <= "\u0dff" for ch in t), True)
+    check("genre has no slang", any(w in t for w in ("බන්", "මචන්", "බං")), False)
+
+    empty = catalog.fallback_text("genre", "Horror", {"ok": True, "genre": "Horror", "items": []})
+    check("no genre matches -> says none yet", "Horror" in empty and "නැහැ" in empty, True)
+
+    down = catalog.fallback_text("genre", "Action", {"ok": False})
+    check("unreachable -> apologises, no 'none exist' claim", "බැරි" in down, True)
+    check("unreachable does not say none", "නැහැ" in down, False)
+
+    hit = catalog.fallback_text("site", "Your Name", {
+        "ok": True, "hit": {"title": "Your Name", "url": "https://x/anime/1"},
+    })
+    check("hit names the title", "Your Name" in hit, True)
+    check("hit confirms it is on the site", "ඔව්" in hit, True)
+
+    missing = catalog.fallback_text("site", "Jujutsu Kaisen Season 5", {
+        "ok": True, "hit": None, "missing_season": 5,
+        "others": [{"title": "Jujutsu Kaisen Season 01"}, {"title": "Jujutsu Kaisen Season 03"}],
+    })
+    check("missing season says so", "නැහැ" in missing, True)
+    check("missing season names the ones that exist",
+          "Season 01" in missing and "Season 03" in missing, True)
+
+    gone = catalog.fallback_text("site", "Witch Hat Atelier", {"ok": True, "hit": None})
+    check("not found names the title", "Witch Hat Atelier" in gone, True)
+
+    down_site = catalog.fallback_text("site", "Naruto", {"ok": False})
+    check("site unreachable -> apologises", "බැරි" in down_site, True)
+
+    check("never empty", all([
+        genre_hit and t, empty, down, hit, missing, gone, down_site,
+    ]), True)
+
+
 def main() -> None:
     test_tag_parsing()
     test_ranking()
@@ -621,6 +666,7 @@ def main() -> None:
     test_loading_text()
     test_season_helpers()
     test_genre_buttons_and_block()
+    test_fallback_text()
     asyncio.run(test_search_ok_and_cache())
     asyncio.run(test_search_failure_is_not_empty())
     asyncio.run(test_lookup_outcomes())

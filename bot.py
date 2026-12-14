@@ -656,6 +656,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         # her. Only these questions pay for this second call.
         text, request = catalog.split_request(text)
         lookup = None
+        fallback = ""
         buttons: list[list[tuple[str, str]]] = []
         if request:
             # Answer instantly with a placeholder - the lookup plus the second
@@ -674,6 +675,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
                     )
                     block = catalog.genre_prompt_block(request.value, genre)
                     buttons = catalog.genre_buttons(genre)
+                    fallback = catalog.fallback_text("genre", request.value, genre)
                 else:
                     lookup = await catalog.lookup(request.value)
                     log.info(
@@ -684,6 +686,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
                     )
                     block = catalog.prompt_block(request.value, lookup)
                     buttons = catalog.buttons_for(lookup)
+                    fallback = catalog.fallback_text("site", request.value, lookup)
                 text = await gemini.generate(
                     system=system + block,
                     history=history,
@@ -692,6 +695,14 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
                 text = _tidy(text)
                 # She was told not to, but strip a repeated tag just in case.
                 text, _ = catalog.split_request(text)
+                if not text:
+                    # The lookup already succeeded, so the facts and buttons are
+                    # known - answer from them instead of a "no idea" message.
+                    log.warning(
+                        "empty reply after %s lookup - using built-in answer",
+                        request.kind,
+                    )
+                    text = fallback
             finally:
                 await _stop_spinner(spinner, spin_stop)
                 spinner = None
@@ -707,6 +718,9 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
             )
         else:
             text = catalog.ensure_link(text, (lookup or {}).get("hit"))
+
+        if not text and fallback:
+            text = fallback
 
         if not text and not sticker_emoji:
             await _drop_loading(loading)

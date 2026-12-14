@@ -13,6 +13,9 @@ every nasty thing free Gemini keys do in real life:
   5. every key dead                         -> AllKeysExhausted (canned reply)
   6. server 503                             -> key cooled down, retried elsewhere
   7. thinkingConfig rejected                -> stripped and retried
+  8. model 404                              -> next model answers
+  9. HTTP 200 with no text                  -> retried, never sent as an answer
+ 10. empty on every model                   -> graceful exhaustion
 """
 
 from __future__ import annotations
@@ -188,6 +191,51 @@ async def main() -> int:
         results.append(check("outcome", text == "second model answered", text))
     except AllKeysExhausted as exc:
         results.append(check("outcome", False, f"exhausted: {exc}"))
+    finally:
+        await client.aclose()
+
+    # An HTTP 200 with no text must never be handed back as an answer.
+    pool = KeyPool(KEYS, daily_limit=100)
+    client = GeminiClient(pool, ["m-one", "m-two"], thinking="low")
+    seen: list[bool] = []
+
+    async def fake_empty(model: str, key, body: dict) -> str:
+        seen.append("thinkingConfig" in (body.get("generationConfig") or {}))
+        if len(seen) == 1:
+            return "   "  # 200 OK, but the model wrote nothing
+        return "answered after retry"
+
+    client._call = fake_empty  # type: ignore[assignment]
+    print("\n9. empty reply -> retried (thinking off), never returned as an answer")
+    try:
+        text = await client.generate(system="s", history=[], user_text="hi")
+        results.append(
+            check(
+                "outcome",
+                text == "answered after retry" and seen == [True, False],
+                f"got {text!r}, thinking flags {seen}",
+            )
+        )
+    except AllKeysExhausted as exc:
+        results.append(check("outcome", False, f"exhausted: {exc}"))
+    finally:
+        await client.aclose()
+
+    # Empty on every model -> graceful exhaustion (bot shows an error, not
+    # "I couldn't think of an answer").
+    pool = KeyPool(KEYS, daily_limit=100)
+    client = GeminiClient(pool, ["m-one", "m-two"], thinking="off")
+
+    async def fake_always_empty(model: str, key, body: dict) -> str:
+        return ""
+
+    client._call = fake_always_empty  # type: ignore[assignment]
+    print("\n10. empty on every model -> graceful exhaustion")
+    try:
+        text = await client.generate(system="s", history=[], user_text="hi")
+        results.append(check("outcome", False, f"returned {text!r}"))
+    except AllKeysExhausted:
+        results.append(check("outcome", True, "AllKeysExhausted (correct)"))
     finally:
         await client.aclose()
 

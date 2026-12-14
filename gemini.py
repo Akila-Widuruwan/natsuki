@@ -442,6 +442,21 @@ class GeminiClient:
                     last_error = exc
                     continue
 
+                if not text.strip():
+                    # HTTP 200 but no text at all - usually the whole output
+                    # budget went to "thought" parts, or a silent finishReason.
+                    # Treat it as a failed attempt, never as an answer: handing
+                    # "" back makes the bot say "I couldn't think of a reply".
+                    last_error = TransientFailure("empty reply from model")
+                    if with_thinking:
+                        # Retry this model once with thinking off, same key.
+                        self._thinking_ok[model] = False
+                        tried.discard(key.index)
+                        continue
+                    # Thinking is already off - not this key's fault, move on.
+                    model_errors += 1
+                    break
+
                 self.pool.report_success(key)
                 self.last_model_used = model
                 return text

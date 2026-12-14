@@ -104,6 +104,22 @@ the anime pages. If nothing is tagged, she says so and points at 📝 Request
 instead of padding the list with loose matches. Genres are matched in English
 (`Action`, `Romance`, `Slice of Life`), whatever language the question is in.
 
+### When the model returns nothing
+
+Gemini occasionally answers **HTTP 200 with no text** — usually the whole
+output budget went to internal "thinking" parts. Returning that `""` as a
+successful reply made her say `හ්ම්ම්... ඒකට මට හරියට උත්තරයක් හිතාගන්න බැරි
+උනා` even though the lookup had worked. Two layers now stop that:
+
+- `gemini.py` treats an empty reply as a **failed attempt**, retries that model
+  once with thinking disabled, then moves to the next model. An empty string is
+  never handed back as an answer.
+- A lookup already knows the facts, so `catalog.fallback_text()` holds a
+  ready-made Sinhala answer for every lookup outcome (genre list, found, season
+  missing, not on the site, site unreachable). If the second generation still
+  comes back empty, that text is sent with the same buttons — a found anime can
+  no longer collapse into "no idea".
+
 **Stays in Sinhala.** Gemini sometimes leaks a word of another language into a
 Sinhala reply (Hebrew `אה`, Vietnamese `bận`, stray Japanese kana). A scrubber
 removes them, keeping the Sinhala text it was glued to.
@@ -474,7 +490,7 @@ Keys are picked **least-used-first**, so all your keys drain evenly instead of
 burning the first one to death before touching the second.
 
 Run `python selftest.py` to watch all of this simulated offline — no keys
-needed, 8 scenarios, all should pass.
+needed, 10 scenarios, all should pass.
 
 ---
 
@@ -545,7 +561,7 @@ data/         created automatically - database and logs
 Test without touching Telegram:
 
 ```bat
-python selftest.py          :: 8 failover scenarios, no keys needed
+python selftest.py          :: 10 failover scenarios, no keys needed
 python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
