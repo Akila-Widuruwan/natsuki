@@ -354,14 +354,24 @@ async def _send(
 # that long reads as "she ignored me", so we post a placeholder immediately and
 # turn it into the real answer when the lookup lands.
 _LOADING_BASE = "පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා බලන්නම්"
-_SPIN = ("⏳", "⌛")
+# Telegram has no native spinner, so the dots grow one by one on the same
+# message: "බලන්නම්" -> "බලන්නම්." -> "බලන්නම්.." -> "බලන්නම්..."
+# A 2-frame hourglass flip just looked like a static emoji.
+_DOTS = ("", ".", "..", "...")
+_DOT_EVERY = 1.0
+# A 🤔 sticker under the placeholder while she checks the catalogue.
+_THINKING_EMOJI = "🤔"
+
+
+def _loading_text(step: int = 0) -> str:
+    return f"{_LOADING_BASE}{_DOTS[step % len(_DOTS)]}"
 
 
 async def _send_loading(msg):
     """Post the placeholder. Returns the Message, or None if it could not be sent."""
     try:
         return await msg.reply_text(
-            f"{_LOADING_BASE} {_SPIN[0]}",
+            _loading_text(),
             do_quote=True,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
@@ -370,18 +380,48 @@ async def _send_loading(msg):
         return None
 
 
+async def _send_thinking_sticker(msg):
+    """Send a 🤔 sticker while she thinks. Returns the Message or None."""
+    if not config.STICKERS_ENABLED or not stickers.pack.loaded:
+        return None
+    file_id = stickers.pack.pick(_THINKING_EMOJI)
+    if not file_id:
+        return None
+    try:
+        return await msg.reply_sticker(file_id, do_quote=True)
+    except TypeError:
+        try:
+            return await msg.reply_sticker(file_id)
+        except Exception as exc:
+            log.warning("thinking sticker failed: %s", exc)
+            return None
+    except Exception as exc:
+        log.warning("thinking sticker failed: %s", exc)
+        return None
+
+
+async def _drop_thinking_sticker(sticker_msg) -> None:
+    """Remove the thinking sticker once the answer is ready."""
+    if sticker_msg is None:
+        return
+    try:
+        await sticker_msg.delete()
+    except Exception:
+        pass
+
+
 async def _spin_loading(message, stop: asyncio.Event) -> None:
-    """Flip the hourglass while we work. Telegram has no native spinner."""
+    """Grow the dots while we work. Telegram has no native spinner."""
     i = 0
     while not stop.is_set():
         try:
-            await asyncio.wait_for(stop.wait(), timeout=1.2)
+            await asyncio.wait_for(stop.wait(), timeout=_DOT_EVERY)
             return
         except asyncio.TimeoutError:
             pass
         i += 1
         try:
-            await message.edit_text(f"{_LOADING_BASE} {_SPIN[i % 2]}")
+            await message.edit_text(_loading_text(i))
         except Exception:
             # Message deleted, or rate limited - just stop animating.
             return
@@ -645,6 +685,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
     typing_task = asyncio.create_task(_typing(chat, stop))
     loading = None
     spinner = None
+    thinking = None
     spin_stop = asyncio.Event()
 
     try:
@@ -677,6 +718,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
             loading = await _send_loading(msg)
             if loading is not None:
                 spinner = asyncio.create_task(_spin_loading(loading, spin_stop))
+            thinking = await _send_thinking_sticker(msg)
             try:
                 if request.kind == "genre":
                     genre = await catalog.by_genre(request.value)
@@ -728,6 +770,9 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
             finally:
                 await _stop_spinner(spinner, spin_stop)
                 spinner = None
+                # The thinking sticker has done its job once the answer is here.
+                await _drop_thinking_sticker(thinking)
+                thinking = None
 
         # Pull the [[sticker:😅]] tag out before anything is shown.
         text, sticker_emoji = stickers.split_tag(text)

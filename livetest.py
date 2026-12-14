@@ -17,6 +17,7 @@ import sys
 
 import bot
 import config
+import stickers
 
 
 class FakeChat:
@@ -66,10 +67,18 @@ def _collect_buttons(kwargs: dict, into: list[tuple[str, str]]) -> None:
                 into.append((getattr(btn, "text", ""), url))
 
 
+class _Sticker:
+    """Stands in for the sticker Message; the bot deletes it after answering."""
+
+    async def delete(self) -> None:
+        pass
+
+
 class FakeMessage:
     def __init__(self) -> None:
         self.sent: list[str] = []
         self.buttons: list[tuple[str, str]] = []
+        self.notes: list[str] = []
         self.reply_to_message = None
         self.entities = []
 
@@ -81,6 +90,10 @@ class FakeMessage:
         # The real bot sends a banner with the reply as its caption.
         _collect_buttons(kwargs, self.buttons)
         self.sent.append(f"[banner] {caption or ''}")
+
+    async def reply_sticker(self, file_id, **_kwargs) -> _Sticker:
+        self.notes.append("[sticker 🤔 while thinking]")
+        return _Sticker()
 
     async def edit_text(self, text: str, **kwargs) -> None:
         if self.sent:
@@ -102,6 +115,7 @@ class FakeUpdate:
 async def say(update: FakeUpdate, prompt: str, label: str) -> None:
     update.effective_message.sent.clear()
     update.effective_message.buttons.clear()
+    update.effective_message.notes.clear()
     # Bypass the anti-spam gate so the test can fire several prompts quickly.
     bot._user_last.clear()
     bot._chat_last.clear()
@@ -111,10 +125,16 @@ async def say(update: FakeUpdate, prompt: str, label: str) -> None:
     print(f"  nethu> {out}")
     for label_text, url in update.effective_message.buttons:
         print(f"  [btn] {label_text} -> {url}")
+    for note in update.effective_message.notes:
+        print(f"  {note}")
 
 
 async def main() -> int:
     prompt = sys.argv[1] if len(sys.argv) > 1 else None
+
+    # Use the cached pack so sticker sends (thinking sticker, [[sticker:..]])
+    # behave like the real bot instead of being silently skipped.
+    stickers.pack._load_cache()
 
     print("=" * 66)
     print(" Natsuki live pipeline test")

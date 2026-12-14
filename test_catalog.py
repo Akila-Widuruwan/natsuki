@@ -20,6 +20,7 @@ import json
 
 import bot
 import catalog
+import stickers
 
 _passed = 0
 _failed = 0
@@ -403,7 +404,16 @@ def test_loading_text() -> None:
 
     check("placeholder asks for a moment", "පොඩ්ඩක් ඉන්න" in bot._LOADING_BASE, True)
     check("placeholder promises a quick check", "බලන්නම්" in bot._LOADING_BASE, True)
-    check("spinner frames differ", len(set(bot._SPIN)) == 2, True)
+    check("dot frames differ", len(set(bot._DOTS)) == 4, True)
+    check("dot frames grow", list(bot._DOTS), ["", ".", "..", "..."])
+    check("frame 0 is the bare text", bot._loading_text(0), bot._LOADING_BASE)
+    check("frame 2 adds two dots", bot._loading_text(2), bot._LOADING_BASE + "..")
+    check("frames cycle", bot._loading_text(4), bot._LOADING_BASE)
+    check("no hourglass left", "⏳" in bot._LOADING_BASE + "".join(bot._DOTS), False)
+    check("thinking emoji is a real pack mood",
+          stickers.pack.pick(bot._THINKING_EMOJI) is not None
+          if stickers.pack.loaded else True, True)
+    check("thinking emoji is 🤔", bot._THINKING_EMOJI, "🤔")
 
 
 class FakePhotoMsg:
