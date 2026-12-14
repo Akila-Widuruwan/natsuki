@@ -418,6 +418,54 @@ async def _stop_spinner(spinner, event: asyncio.Event) -> None:
         pass
 
 
+# Telegram caps a photo caption at 1024 characters. The replies are usually far
+# shorter, but a long one must not make the whole photo send fail.
+_CAPTION_LIMIT = 1024
+
+
+def _split_caption(text: str, limit: int = _CAPTION_LIMIT) -> tuple[str, str]:
+    """(caption, leftover) - leftover is empty unless the text is too long."""
+    if len(text) <= limit:
+        return text, ""
+    cut = text.rfind("\n", 0, limit)
+    if cut < limit // 2:
+        cut = text.rfind(" ", 0, limit)
+    if cut <= 0:
+        cut = limit
+    return text[:cut].rstrip(), text[cut:].strip()
+
+
+async def _send_photo(msg, text: str, image: str, buttons=None) -> bool:
+    """
+    Send the anime banner with the reply as its caption.
+
+    Returns False if Telegram refused the photo, so the caller can fall back to
+    plain text - a broken image URL must never swallow the answer.
+    """
+    caption, rest = _split_caption(text)
+    markup = _keyboard(buttons)
+    try:
+        await msg.reply_photo(
+            photo=image,
+            caption=caption,
+            reply_markup=markup,
+            do_quote=True,
+        )
+    except TypeError:
+        # Signature drift between PTB versions.
+        try:
+            await msg.reply_photo(photo=image, caption=caption, reply_markup=markup)
+        except Exception as exc:
+            log.warning("banner send failed: %s", exc)
+            return False
+    except Exception as exc:
+        log.warning("banner send failed: %s", exc)
+        return False
+    if rest:
+        await _send(msg, rest)
+    return True
+
+
 async def _typing(chat, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
@@ -658,10 +706,20 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         memory.bump("replies")
 
         if text:
-            # The placeholder becomes the answer: no second message, no
-            # leftover "checking" bubble in the chat.
-            if not await _finish_loading(loading, text, buttons):
-                await _send(msg, text, buttons=buttons)
+            sent = False
+            image = ((lookup or {}).get("hit") or {}).get("image")
+            if image:
+                # The banner turns the reply into a card. A text message cannot
+                # be edited into a photo, so the placeholder goes and the photo
+                # takes its place.
+                await _drop_loading(loading)
+                loading = None
+                sent = await _send_photo(msg, text, image, buttons)
+            if not sent:
+                # The placeholder becomes the answer: no second message, no
+                # leftover "checking" bubble in the chat.
+                if not await _finish_loading(loading, text, buttons):
+                    await _send(msg, text, buttons=buttons)
         elif loading is not None:
             await _drop_loading(loading)
 

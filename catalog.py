@@ -100,6 +100,11 @@ def _shape(item: dict) -> dict:
     hit = {k: item.get(k) for k in _KEEP if item.get(k) not in (None, "", [])}
     hit["title"] = str(hit.get("title") or "").strip()
     hit["url"] = f"{SITE_URL}/anime/{hit.get('id')}"
+    # Wide banner for the chat card. The poster is the fallback for the few
+    # titles that have no banner set.
+    hit["image"] = str(
+        item.get("bannerImage") or item.get("coverImage") or ""
+    ).strip()
     return hit
 
 
@@ -357,8 +362,9 @@ def prompt_block(query: str, result: dict) -> str:
 
         lines.append(
             "Tell the user it IS on the site. The page link is attached to your "
-            "reply as a tappable button automatically, so do NOT paste the URL "
-            "into your text. You may mention the episode count or year."
+            "reply as a tappable button automatically, and the anime's banner "
+            "image is sent with it - do NOT paste the URL into your text and do "
+            "not describe the picture. You may mention the episode count or year."
         )
 
     lines.append("The lookup is already done - do NOT write another [[site:...]] tag.")

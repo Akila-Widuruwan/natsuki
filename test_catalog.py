@@ -172,9 +172,19 @@ def test_shape_strips_payload() -> None:
 
     hit = catalog._shape(SAMPLE[0])
     check("description dropped", "description" in hit, False)
-    check("image dropped", "bannerImage" in hit, False)
+    check("raw image keys dropped", "bannerImage" in hit, False)
     check("episodes kept", hit["episodes"], 2)
     check("url built from id", hit["url"], f"{catalog.SITE_URL}/anime/70")
+    check("banner kept as the card image", hit["image"], SAMPLE[0]["bannerImage"])
+
+    # Titles with no banner fall back to the poster.
+    poster_only = catalog._shape({
+        "id": 9, "title": "No Banner", "coverImage": "https://img.invalid/poster.jpg",
+    })
+    check("cover used when no banner", poster_only["image"], "https://img.invalid/poster.jpg")
+
+    no_image = catalog._shape({"id": 10, "title": "Nothing"})
+    check("no image at all -> empty string", no_image["image"], "")
 
 
 async def test_search_ok_and_cache() -> None:
@@ -251,6 +261,7 @@ def test_prompt_block() -> None:
     check("yes case says YES", "ON THE SITE: YES" in block, True)
     check("yes case includes the page link", hit["url"] in block, True)
     check("yes case forbids a second tag", "do NOT write another" in block, True)
+    check("yes case tells her a banner is attached", "banner" in block.lower(), True)
     check("description never leaks into prompt", "long sinhala synopsis" in block, False)
     check("episode count offered", "13 episodes" in block, True)
 
@@ -381,6 +392,67 @@ def test_loading_text() -> None:
     check("spinner frames differ", len(set(bot._SPIN)) == 2, True)
 
 
+class FakePhotoMsg:
+    """Captures reply_photo / reply_text instead of calling Telegram."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.calls: list[dict] = []
+        self.fail = fail
+
+    async def reply_photo(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("telegram rejected the photo")
+        self.calls.append({"kind": "photo", **kwargs})
+
+    async def reply_text(self, text, **kwargs):
+        self.calls.append({"kind": "text", "text": text})
+
+
+async def test_banner_send() -> None:
+    print("\nthe banner is sent with the reply as its caption")
+
+    buttons = [[("🎬 Anime එක බලන්න", "https://anilanka.netlify.app/anime/2")]]
+    msg = FakePhotoMsg()
+    ok = await bot._send_photo(msg, "අම්මෝ ඔව් තියෙනවා 🌸", "https://img.invalid/b.jpg", buttons)
+
+    check("send reports success", ok, True)
+    check("one message sent", len(msg.calls), 1)
+    call = msg.calls[0]
+    check("it is a photo", call["kind"], "photo")
+    check("photo url passed through", call["photo"], "https://img.invalid/b.jpg")
+    check("reply text is the caption", call["caption"], "අම්මෝ ඔව් තියෙනවා 🌸")
+    check("buttons attached to the photo", call["reply_markup"] is not None, True)
+    check("button url survives", call["reply_markup"].inline_keyboard[0][0].url,
+          "https://anilanka.netlify.app/anime/2")
+    check("quotes the user's message", call["do_quote"], True)
+
+    # A refused photo must report failure so the caller can fall back to text.
+    msg = FakePhotoMsg(fail=True)
+    ok = await bot._send_photo(msg, "හරි", "https://img.invalid/b.jpg", buttons)
+    check("refused photo -> False", ok, False)
+    check("nothing was sent", msg.calls, [])
+
+
+async def test_long_caption() -> None:
+    print("\na caption over 1024 chars spills into a second message")
+
+    long_text = "අ" * 1500
+    caption, rest = bot._split_caption(long_text)
+    check("caption fits the limit", len(caption) <= 1024, True)
+    check("leftover is non-empty", len(rest) > 0, True)
+    check("nothing lost", len(caption) + len(rest) >= 1500, True)
+
+    short = "කෙටි උත්තරයක් 🌸"
+    check("short text is one caption", bot._split_caption(short), (short, ""))
+
+    msg = FakePhotoMsg()
+    await bot._send_photo(msg, long_text, "https://img.invalid/b.jpg", None)
+    kinds = [c["kind"] for c in msg.calls]
+    check("photo first, then text", kinds, ["photo", "text"])
+    check("caption within limit", len(msg.calls[0]["caption"]) <= 1024, True)
+    check("remainder sent as text", msg.calls[1]["text"], rest)
+
+
 def main() -> None:
     test_tag_parsing()
     test_ranking()
@@ -395,6 +467,8 @@ def main() -> None:
     asyncio.run(test_search_ok_and_cache())
     asyncio.run(test_search_failure_is_not_empty())
     asyncio.run(test_lookup_outcomes())
+    asyncio.run(test_banner_send())
+    asyncio.run(test_long_caption())
 
     print(f"\n{_passed} passed, {_failed} failed")
     if _failed:
