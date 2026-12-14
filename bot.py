@@ -1,0 +1,1065 @@
+"""
+Natsuki (නෙතුකි) - a Sinhala-speaking anime group chat bot for Telegram.
+
+Run with:   python bot.py
+Setup:      see README.md
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import hashlib
+import html
+import logging
+import os
+import random
+import re
+import signal
+import sys
+import time
+from logging.handlers import RotatingFileHandler
+
+from aiohttp import web
+from telegram import LinkPreviewOptions, Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import anilanka as site_info
+import config
+import persona
+import stickers
+import webserver
+from gemini import AllKeysExhausted, ContentBlocked, GeminiClient, KeyPool
+from memory import Memory
+
+# --------------------------------------------------------------------------
+# Logging (UTF-8 safe - Windows consoles default to cp1252)
+# --------------------------------------------------------------------------
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+log = logging.getLogger("natsuki")
+log.setLevel(logging.INFO)
+_fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", "%H:%M:%S")
+
+_console = logging.StreamHandler(sys.stdout)
+_console.setFormatter(_fmt)
+log.addHandler(_console)
+
+try:
+    _file = RotatingFileHandler(
+        config.LOG_PATH, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+    )
+    _file.setFormatter(_fmt)
+    log.addHandler(_file)
+except Exception:
+    pass
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+
+# --------------------------------------------------------------------------
+# Runtime state
+# --------------------------------------------------------------------------
+memory = Memory()
+pool = KeyPool(config.API_KEYS, config.DAILY_LIMIT_PER_KEY)
+gemini = GeminiClient(pool, config.MODELS)
+
+_user_last: dict[int, float] = {}
+_chat_last: dict[int, float] = {}
+_sticker_last: dict[int, float] = {}
+
+_LATIN_TRIGGER = re.compile(
+    r"\b(" + "|".join(re.escape(w) for w in config.TRIGGER_WORDS if w.isascii()) + r")\b",
+    re.IGNORECASE,
+) if any(w.isascii() for w in config.TRIGGER_WORDS) else None
+
+_SINHALA_TRIGGERS = [w for w in config.TRIGGER_WORDS if not w.isascii()]
+
+_NAME_PREFIX = re.compile(
+    r"^\s*(?:natsuki|නෙතුකි|නට්සුකි)\s*[:：\-–]\s*", re.IGNORECASE
+)
+
+# Gemini occasionally leaks a word from another language into an otherwise
+# Sinhala reply ("bận", "اولට"). These scripts are never legitimate here, so we
+# drop the whole contaminated word rather than just the odd character.
+# Sinhala (U+0D80-U+0DFF), Latin, Japanese titles, emoji are all kept.
+_FOREIGN_CHARS = (
+    "\u0370-\u03FF"  # Greek
+    "\u0400-\u04FF"  # Cyrillic
+    "\u0590-\u05FF"  # Hebrew
+    "\u0600-\u06FF"  # Arabic
+    "\u0750-\u077F"  # Arabic Supplement
+    "\u0900-\u097F"  # Devanagari
+    "\u0980-\u09FF"  # Bengali
+    "\u0A00-\u0A7F"  # Gurmukhi
+    "\u0A80-\u0AFF"  # Gujarati
+    "\u0B80-\u0BFF"  # Tamil
+    "\u0C00-\u0C7F"  # Telugu
+    "\u0C80-\u0CFF"  # Kannada
+    "\u0D00-\u0D7F"  # Malayalam
+    "\u0E00-\u0E7F"  # Thai
+    "\u0E80-\u0EFF"  # Lao
+    "\u0F00-\u0FFF"  # Tibetan
+    "\u1000-\u109F"  # Myanmar
+    "\u1780-\u17FF"  # Khmer
+    "\u1E00-\u1EFF"  # Latin Extended Additional (Vietnamese etc.)
+    "\u3040-\u309F"  # Hiragana
+    "\u30A0-\u30FF"  # Katakana
+    "\u4E00-\u9FFF"  # CJK ideographs
+    "\uAC00-\uD7AF"  # Hangul
+)
+# A whitespace-delimited token that contains at least one such character.
+_FOREIGN_TOKEN = re.compile(rf"\S*[{_FOREIGN_CHARS}]+\S*")
+_FOREIGN_RUN = re.compile(rf"[{_FOREIGN_CHARS}]+")
+
+
+def _fix_token(token: str) -> str:
+    """
+    Clean one contaminated token.
+
+    Foreign text is often glued straight onto a Sinhala word with no space
+    ("පුළුවන්んですよね"), so we usually keep the Sinhala part and drop only the
+    foreign characters. But when nothing meaningful survives - or only a tiny
+    ASCII stub like "bn" from "bận" - the whole token is debris and goes.
+    """
+    rest = _FOREIGN_RUN.sub("", token)
+    core = re.sub(r"[^\w]", "", rest)
+    if not core or (core.isascii() and len(core) <= 3):
+        return ""
+    return rest
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+def is_admin(update: Update) -> bool:
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat:
+        return False
+    if config.ADMIN_IDS:
+        return user.id in config.ADMIN_IDS
+    # No admins configured -> private chat only, so a group cannot hijack it.
+    return chat.type == "private"
+
+
+def _chat_allowed(update: Update) -> bool:
+    """
+    Is this chat one the bot is allowed to work in?
+
+    Empty ALLOWED_CHAT_IDS means "no restriction", so an unconfigured bot still
+    behaves exactly as before. Once a list is set, the bot is deaf everywhere
+    else: no replies, no welcomes, no stickers, no commands.
+
+    Admins keep private-chat access on purpose - that is where you run /stats
+    and /keys without spamming the group.
+    """
+    chat = update.effective_chat
+    if not chat:
+        return False
+    if not config.ALLOWED_CHAT_IDS:
+        return True
+    if chat.id in config.ALLOWED_CHAT_IDS:
+        return True
+    user = update.effective_user
+    return bool(chat.type == "private" and user and user.id in config.ADMIN_IDS)
+
+
+def _allowed_only(handler):
+    """
+    Drop the update silently unless the chat is on the whitelist.
+
+    Applied at registration time in build_app(), so no handler can forget it.
+    /id is deliberately left unwrapped - you need it to discover a chat id in
+    the first place.
+    """
+
+    @functools.wraps(handler)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not _chat_allowed(update):
+            return None
+        return await handler(update, context)
+
+    return wrapper
+
+
+def _mentions_bot(update: Update, bot_username: str, bot_id: int) -> bool:
+    msg = update.effective_message
+    if not msg:
+        return False
+
+    # Reply to something the bot said
+    reply = msg.reply_to_message
+    if reply and reply.from_user and reply.from_user.id == bot_id:
+        return True
+
+    text = msg.text or ""
+    for ent in msg.entities or []:
+        if ent.type == "mention":
+            if text[ent.offset : ent.offset + ent.length].lower() == f"@{bot_username}".lower():
+                return True
+        elif ent.type == "text_mention" and ent.user and ent.user.id == bot_id:
+            return True
+    return False
+
+
+def _calls_name(text: str) -> bool:
+    if _LATIN_TRIGGER and _LATIN_TRIGGER.search(text):
+        return True
+    return any(w in text.lower() for w in _SINHALA_TRIGGERS)
+
+
+def _strip_trigger(text: str, bot_username: str) -> str:
+    cleaned = re.sub(rf"@{re.escape(bot_username)}", "", text, flags=re.IGNORECASE)
+    if _LATIN_TRIGGER:
+        cleaned = _LATIN_TRIGGER.sub("", cleaned)
+    for w in _SINHALA_TRIGGERS:
+        cleaned = cleaned.replace(w, "")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.:;-")
+    return cleaned or text.strip()
+
+
+def _tidy(text: str) -> str:
+    """Make model output safe to drop into a plain-text Telegram message."""
+    # Strip markdown first, so "**Natsuki:** ..." can then lose its name prefix.
+    text = text.replace("**", "").replace("__", "")
+    text = _NAME_PREFIX.sub("", text)
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
+
+    # Buddy-slang out, soft imperatives in.
+    text = _deslang(text)
+    text = _limit_soft_ko(text)
+
+    # Scrub leaked foreign-script words, then tidy the gap they leave behind.
+    if _FOREIGN_TOKEN.search(text):
+        log.warning("scrubbed foreign script from reply")
+        text = _FOREIGN_TOKEN.sub(lambda m: _fix_token(m.group(0)), text)
+
+    # One shared whitespace cleanup for every substitution above.
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r" +([,.!?])", r"\1", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _chunks(text: str, size: int = config.MAX_TELEGRAM_CHARS) -> list[str]:
+    if len(text) <= size:
+        return [text]
+    out, buf = [], ""
+    for para in text.split("\n"):
+        if len(buf) + len(para) + 1 > size:
+            if buf:
+                out.append(buf)
+            while len(para) > size:
+                out.append(para[:size])
+                para = para[size:]
+            buf = para
+        else:
+            buf = f"{buf}\n{para}" if buf else para
+    if buf:
+        out.append(buf)
+    return out or [text[:size]]
+
+
+async def _send(msg, text: str) -> None:
+    """Reply in chunks, quoting the original when Telegram allows it."""
+    for i, part in enumerate(_chunks(text)):
+        if not part.strip():
+            continue
+        kwargs = {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
+        if i == 0:
+            kwargs["do_quote"] = True
+        try:
+            await msg.reply_text(part, **kwargs)
+        except TypeError:
+            # Older/newer PTB signature - retry with the bare minimum.
+            await msg.reply_text(part)
+        except BadRequest:
+            await msg.reply_text(part)
+
+
+async def _typing(chat, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await chat.send_action(ChatAction.TYPING)
+        except TelegramError:
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=4.5)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _send_html(msg, text: str) -> None:
+    """Send with HTML (for member mentions / links), falling back to plain text."""
+    try:
+        await msg.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            do_quote=False,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except BadRequest:
+        # Malformed entity in the generated text - degrade instead of failing.
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        await msg.reply_text(plain)
+
+
+# Buddy-slang and blunt imperatives make her sound like one of the boys instead
+# of a cute girl. The persona forbids them, but Gemini still slips them in, so
+# we clean up the visible reply.
+#
+# NOTE: regex \b is useless here. Sinhala anusvara (ං) and virama (්) are
+# combining marks, which Python does not count as word characters - so \b lands
+# in the wrong place, missing "බන්," while matching inside "බංකුවේ". We build
+# explicit lookarounds over the whole Sinhala block instead.
+_SINHALA_BLOCK = "\u0D80-\u0DFF\u200d"
+_WORD_CHARS = f"A-Za-z0-9{_SINHALA_BLOCK}"
+_NOT_BEFORE = f"(?<![{_WORD_CHARS}])"
+_NOT_AFTER = f"(?![{_WORD_CHARS}])"
+
+
+def _word(*words: str) -> re.Pattern[str]:
+    """Whole-word match that understands Sinhala combining marks."""
+    alternation = "|".join(words)
+    return re.compile(f"{_NOT_BEFORE}(?:{alternation}){_NOT_AFTER}")
+
+
+_DESLANG: list[tuple[re.Pattern[str], str]] = [
+    # male-to-male vocatives -> drop entirely
+    (_word("මචං", "මචන්", "බං", "බන්", "යකෝ", "බොස්", "මචංලා"), ""),
+    (_word("අඩෝ"), "අනේ"),
+    # blunt imperatives -> the soft "-න්නකෝ" form
+    (_word("කාපන්"), "කන්නකෝ"),
+    (_word("බීපන්"), "බොන්නකෝ"),
+    (_word("බලාපන්", "බලපන්"), "බලන්නකෝ"),
+    (_word("කියාපන්", "කියපන්"), "කියන්නකෝ"),
+    (_word("අහපන්"), "අහන්නකෝ"),
+    (_word("දාපන්"), "දාන්නකෝ"),
+    (_word("එවපන්"), "එවන්නකෝ"),
+    (_word("කරපන්"), "කරන්නකෝ"),
+    (_word("යාපන්"), "යන්නකෝ"),
+    (_word("ගනිපන්"), "ගන්නකෝ"),
+    (_word("ඉඳපන්"), "ඉන්නකෝ"),
+]
+
+
+def _deslang(text: str) -> str:
+    """Swap buddy-slang and rough imperatives for soft, cute Sinhala."""
+    for pattern, replacement in _DESLANG:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+# "-න්නකෝ" is warm, but if every reply ends with it the bot sounds robotic and
+# syrupy. Two guards:
+#   1. at most one per reply
+#   2. only some of those survive - the rest drop to plain "-න්න", which is
+#      still polite and grammatically identical, just less sing-song.
+# Prompting alone could not fix this; the model kept returning to it.
+_SOFT_KO = re.compile(rf"([{_SINHALA_BLOCK}]+න්න(?:ම්)?)කෝ")
+_SOFT_KO_KEEP = 0.45
+
+
+def _limit_soft_ko(text: str) -> str:
+    seen = 0
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal seen
+        seen += 1
+        if seen == 1 and random.random() < _SOFT_KO_KEEP:
+            return match.group(0)
+        return match.group(1)
+
+    return _SOFT_KO.sub(repl, text)
+
+
+def _gate(user_id: int, chat_id: int) -> str | None:
+    """Return a canned message when this request should be refused."""
+    now = time.monotonic()
+    if now - _user_last.get(user_id, 0.0) < config.USER_COOLDOWN:
+        return persona.MSG_RATE_LIMIT
+    if now - _chat_last.get(chat_id, 0.0) < config.CHAT_COOLDOWN:
+        return persona.MSG_CHAT_LIMIT
+    return None
+
+
+def _touch(user_id: int, chat_id: int) -> None:
+    now = time.monotonic()
+    _user_last[user_id] = now
+    _chat_last[chat_id] = now
+
+
+# --------------------------------------------------------------------------
+# Core reply path
+# --------------------------------------------------------------------------
+async def _maybe_sticker(msg, chat_id: int, emoji: str, user_text: str) -> bool:
+    """
+    Send a sticker matching `emoji`, unless it would be spam.
+
+    An explicit "send a sticker" request always goes through; a sticker Natsuki
+    chose herself is rate-limited per chat so she cannot machine-gun the group.
+    """
+    if not config.STICKERS_ENABLED or not stickers.pack.loaded:
+        return False
+
+    requested = stickers.is_requested(user_text)
+    now = time.monotonic()
+    if not requested and (now - _sticker_last.get(chat_id, 0.0)) < config.STICKER_COOLDOWN:
+        return False
+
+    file_id = stickers.pack.pick(emoji)
+    if not file_id:
+        return False
+
+    try:
+        await msg.reply_sticker(file_id, do_quote=True)
+    except TypeError:
+        await msg.reply_sticker(file_id)
+    except BadRequest:
+        log.warning("sticker rejected by Telegram (stale file_id?)")
+        return False
+    except TelegramError as exc:
+        log.warning("sticker send failed: %s", exc)
+        return False
+
+    _sticker_last[chat_id] = now
+    memory.bump("stickers")
+    return True
+
+
+async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str) -> None:
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+
+    blocked = _gate(user.id, chat.id)
+    if blocked:
+        await _send(msg, blocked)
+        return
+
+    if not pool.available():
+        await _send(msg, persona.MSG_QUOTA)
+        return
+
+    _touch(user.id, chat.id)
+
+    stop = asyncio.Event()
+    typing_task = asyncio.create_task(_typing(chat, stop))
+
+    try:
+        history = memory.history(chat.id)
+        text = await gemini.generate(
+            system=persona.system_prompt(chat.title),
+            history=history,
+            user_text=prompt[:4000],
+        )
+        text = _tidy(text)
+
+        # Pull the [[sticker:😅]] tag out before anything is shown.
+        text, sticker_emoji = stickers.split_tag(text)
+
+        if not text and not sticker_emoji:
+            await _send(msg, persona.MSG_EMPTY)
+            return
+
+        memory.add(chat.id, "user", prompt[:4000])
+        if text:
+            memory.add(chat.id, "assistant", text)
+        memory.bump("replies")
+
+        if text:
+            await _send(msg, text)
+
+        if sticker_emoji and await _maybe_sticker(msg, chat.id, sticker_emoji, prompt):
+            log.info("sticker chat=%s emoji=%s", chat.id, sticker_emoji)
+
+        log.info(
+            "reply chat=%s user=%s model=%s chars=%d",
+            chat.id, user.id, gemini.last_model_used, len(text),
+        )
+
+    except ContentBlocked:
+        await _send(msg, persona.MSG_BLOCKED)
+    except AllKeysExhausted as exc:
+        log.warning("all keys exhausted: %s", exc)
+        await _send(msg, persona.MSG_QUOTA)
+    except asyncio.TimeoutError:
+        log.warning("gemini timeout")
+        await _send(msg, persona.MSG_ERROR)
+    except Exception:
+        log.exception("generation failed")
+        await _send(msg, persona.MSG_ERROR)
+    finally:
+        stop.set()
+        typing_task.cancel()
+        try:
+            await typing_task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+# --------------------------------------------------------------------------
+# Handlers
+# --------------------------------------------------------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat and chat.type == "private":
+        await update.effective_message.reply_text(
+            f"හායි! මම {config.BOT_NAME_SI} ({config.BOT_NAME}) 🌸\n\n"
+            f"මම {site_info.CREDIT_LINE}.\n\n"
+            "මට සිංහලෙන් කතා කරන්න පුළුවන්. anime, manga, ඕන දෙයක් ගැන අහන්න.\n"
+            f"{site_info.SITE_NAME} site එක ගැනත් ඕන ප්‍රශ්නයක් අහන්න — බලන්න, request "
+            "කරන්න, save කරන්න හැටි මම දන්නවා 😊\n\n"
+            "Group එකක මාව හඳුනාගන්න නම් @mention කරන්න, මගේ message එකකට reply කරන්න, "
+            "නැත්නම් \"නෙතුකි\" කියලා කතා කරන්න.\n\n"
+            "/site - site link ටික\n"
+            "/help - විධාන බලන්න",
+            do_quote=False,
+        )
+    else:
+        await _send(update.effective_message, f"මම ආවා! 🌸 මම {config.BOT_NAME_SI}. මොකද ඕන?")
+
+
+async def cmd_site(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _send(
+        update.effective_message,
+        f"🌸 {site_info.SITE_NAME}\n\n"
+        f"Watch anime: {site_info.SITE_URL}\n"
+        f"Request an anime: {site_info.SITE_URL}/request\n"
+        f"My List: {site_info.SITE_URL}/my-list\n"
+        f"Sign in: {site_info.SITE_URL}/login\n"
+        f"Updates: {site_info.CHANNEL_URL}\n\n"
+        f"{site_info.CREDIT_LINE}",
+    )
+
+
+async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Greet people who join, and introduce herself when she is added."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    joined = list(msg.new_chat_members or [])
+    if not joined:
+        return
+
+    bot_just_added = any(m.id == context.bot.id for m in joined)
+
+    # She was added somewhere she is not supposed to be. Say so once, quietly,
+    # then stay silent there forever. Nothing else in this handler may run.
+    if not _chat_allowed(update):
+        if bot_just_added:
+            log.warning(
+                "added to a chat outside ALLOWED_CHAT_IDS: %s (%s) - ignoring it",
+                chat.id, chat.title,
+            )
+            await _send(msg, site_info.wrong_group_text())
+        return
+
+    if not config.WELCOME_ENABLED:
+        return
+
+    bot_username = context.bot.username or ""
+
+    # Was the bot itself just added?
+    if bot_just_added:
+        await _send_html(msg, site_info.bot_added_text(bot_username=bot_username))
+        return
+
+    # Bulk joins (e.g. someone adding their alt accounts) - cap it so we do not
+    # flood the group with a dozen greetings.
+    humans = [m for m in joined if not m.is_bot][:3]
+    chat_title = html.escape(chat.title or "අපේ group")
+
+    for member in humans:
+        name = html.escape(member.first_name or "හොඳ මිතුරා")
+        mention = f'<a href="tg://user?id={member.id}">{name}</a>'
+        text = site_info.welcome_text(
+            mention=mention, chat_title=chat_title, bot_username=bot_username
+        )
+        await _send_html(msg, text)
+        log.info("welcomed user=%s in chat=%s", member.id, chat.id)
+
+
+async def cmd_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Preview the welcome message without needing someone to join."""
+    if not is_admin(update):
+        return
+    user = update.effective_user
+    chat = update.effective_chat
+    name = html.escape(user.first_name or "මිතුරා")
+    mention = f'<a href="tg://user?id={user.id}">{name}</a>'
+    text = site_info.welcome_text(
+        mention=mention,
+        chat_title=html.escape(chat.title or "test group"),
+        bot_username=context.bot.username or "",
+    )
+    await _send_html(update.effective_message, "Welcome message preview 👇\n\n" + text)
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lines = [
+        f"*{config.BOT_NAME_SI} ({config.BOT_NAME})* 🌸",
+        f"_{site_info.CREDIT_LINE}_",
+        "",
+        "/site - site link ටික",
+        "/sticker - sticker එකක් එවන්න",
+        "/reset - මගේ මතකය මකන්න",
+        "/id - chat ID එක බලන්න",
+        "/ping - මම ඉන්නවද බලන්න",
+    ]
+    if is_admin(update):
+        lines += [
+            "",
+            "*Admin*",
+            "/stats - usage සාරාංශය",
+            "/keys - API key තත්ත්වය",
+            "/models - model chain එක",
+            "/welcome - welcome message එක preview කරන්න",
+            "/stickers - sticker pack එකේ තත්ත්වය",
+        ]
+    text = "\n".join(lines)
+    try:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        await update.effective_message.reply_text(text.replace("*", "").replace("_", ""))
+
+
+async def cmd_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send a test sticker. /sticker 😭 for a specific mood."""
+    msg = update.effective_message
+    chat = update.effective_chat
+
+    if not config.STICKERS_ENABLED or not stickers.pack.loaded:
+        await _send(msg, "sticker pack එක load වෙලා නෑ 😅")
+        return
+
+    wanted = " ".join(context.args).strip() if context.args else ""
+    file_id = stickers.pack.pick(wanted) if wanted else stickers.pack.random_sticker()
+    if not file_id:
+        await _send(msg, "sticker එකක් හොයාගන්න බැරි උනා 😅")
+        return
+
+    try:
+        await msg.reply_sticker(file_id, do_quote=True)
+    except TypeError:
+        await msg.reply_sticker(file_id)
+    except BadRequest:
+        await _send(msg, "Telegram ඒක reject කළා 😅 (pack එක refresh කරන්න වෙයි)")
+        return
+    _sticker_last[chat.id] = time.monotonic()
+
+
+async def cmd_stickers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin: sticker pack status."""
+    if not is_admin(update):
+        return
+    p = stickers.pack
+    if not p.loaded:
+        await _send(update.effective_message, "pack not loaded")
+        return
+    emojis = " ".join(p.emojis())
+    await _send(
+        update.effective_message,
+        f"*Sticker pack*\n"
+        f"name: {p.name}\n"
+        f"stickers: {p.count} in {len(p.emojis())} moods\n"
+        f"enabled: {config.STICKERS_ENABLED}\n"
+        f"cooldown: {config.STICKER_COOLDOWN:.0f}s\n"
+        f"sent: {memory.bump('stickers', 0)}\n\n"
+        f"{emojis}",
+    )
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    n = memory.clear(update.effective_chat.id)
+    await _send(update.effective_message, f"හරි, මගේ මතකය මැකුවා 🧹 ({n} messages)")
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+    await update.effective_message.reply_text(
+        f"chat_id: {chat.id}\nchat_type: {chat.type}\nyour_id: {user.id}"
+    )
+
+
+async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ready = len(pool.available())
+    await _send(
+        update.effective_message,
+        f"මම ඉන්නවා! 🌸\n"
+        f"keys ready: {ready}/{len(pool.keys)}\n"
+        f"last model: {gemini.last_model_used or '-'}",
+    )
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    used = pool.total_used_today()
+    cap = pool.capacity()
+    pct = (used / cap * 100) if cap else 0
+    lines = [
+        "*Natsuki stats*",
+        f"messages stored: {memory.total_messages()}",
+        f"replies sent: {memory.bump('replies', 0)}",
+        f"requests today: {used}/{cap} ({pct:.0f}%)",
+        f"models: {', '.join(config.MODELS)}",
+        f"group mode: {config.GROUP_MODE}",
+    ]
+    try:
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        await update.effective_message.reply_text("\n".join(lines).replace("*", ""))
+
+
+async def cmd_keys(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    rows = ["*API keys*"]
+    for i, k in enumerate(pool.snapshot(), 1):
+        rows.append(
+            f"{i}. `{k['label']}` — {k['state']} | {k['used']}/{pool.daily_limit} | ok {k['ok']} fail {k['fail']}"
+        )
+        if k["last_error"]:
+            rows[-1] += f"\n    _{k['last_error']}_"
+    text = "\n".join(rows)
+    try:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        await update.effective_message.reply_text(re.sub(r"[`*_]", "", text))
+
+
+async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    await update.effective_message.reply_text(
+        "Model chain (first that works wins):\n"
+        + "\n".join(f"{i}. {m}" for i, m in enumerate(config.MODELS, 1))
+        + f"\n\nthinking: {config.THINKING}\nlast used: {gemini.last_model_used or '-'}"
+    )
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not msg.text or not chat:
+        return
+
+    bot_user = context.bot
+    bot_username = bot_user.username or ""
+    bot_id = bot_user.id
+
+    text = msg.text.strip()
+    if not text or text.startswith("/"):
+        return
+
+    # Decide whether we are being spoken to.
+    if chat.type == "private":
+        prompt = text
+    elif config.GROUP_MODE == "always":
+        prompt = _strip_trigger(text, bot_username) if _calls_name(text) else text
+    elif _mentions_bot(update, bot_username, bot_id) or _calls_name(text):
+        prompt = _strip_trigger(text, bot_username)
+    else:
+        return
+
+    await _answer(update, context, prompt)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, Forbidden):
+        log.warning("blocked by user")
+        return
+    log.error("handler error: %s", err, exc_info=err)
+
+
+# --------------------------------------------------------------------------
+# Boot
+# --------------------------------------------------------------------------
+async def _post_init(app: Application) -> None:
+    me = await app.bot.get_me()
+    log.info("logged in as @%s (%s) id=%s", me.username, me.first_name, me.id)
+    log.info("models: %s", " -> ".join(config.MODELS))
+    log.info("keys: %d | capacity: %d req/day", len(pool.keys), pool.capacity())
+    log.info("group mode: %s", config.GROUP_MODE)
+    if config.ALLOWED_CHAT_IDS:
+        log.info(
+            "locked to %d chat(s): %s",
+            len(config.ALLOWED_CHAT_IDS),
+            ", ".join(str(c) for c in sorted(config.ALLOWED_CHAT_IDS)),
+        )
+        if not config.ADMIN_IDS:
+            log.warning(
+                "ALLOWED_CHAT_IDS is set but ADMIN_USER_IDS is empty - admin "
+                "commands will be unreachable. Add your user id to ADMIN_USER_IDS."
+            )
+    else:
+        log.warning("ALLOWED_CHAT_IDS is empty - the bot answers in ANY chat")
+
+    if config.STICKERS_ENABLED:
+        ok = await stickers.pack.load(config.BOT_TOKEN)
+        if ok:
+            log.info(
+                "stickers: %d in %d moods from '%s'",
+                stickers.pack.count, len(stickers.pack.emojis()), stickers.pack.name,
+            )
+        else:
+            log.warning("sticker pack failed to load - stickers disabled this run")
+
+
+async def _post_shutdown(app: Application) -> None:
+    await gemini.aclose()
+    memory.close()
+
+
+def build_app(webhook: bool = False) -> Application:
+    builder = (
+        Application.builder()
+        .token(config.BOT_TOKEN)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .concurrent_updates(True)
+    )
+    if webhook:
+        # No updater: we receive updates over HTTP and push them into the
+        # queue ourselves. Leaving the updater on would start long-polling
+        # too, and Telegram refuses to allow both at once.
+        builder = builder.updater(None)
+    app = builder.build()
+
+    app.add_handler(CommandHandler("start", _allowed_only(cmd_start)))
+    app.add_handler(CommandHandler("help", _allowed_only(cmd_help)))
+    app.add_handler(CommandHandler("site", _allowed_only(cmd_site)))
+    app.add_handler(CommandHandler("reset", _allowed_only(cmd_reset)))
+    # /id stays open in every chat - it is how you discover a chat id to add
+    # to ALLOWED_CHAT_IDS in the first place. It costs nothing and reveals
+    # only the id of whoever asked.
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("ping", _allowed_only(cmd_ping)))
+    app.add_handler(CommandHandler("stats", _allowed_only(cmd_stats)))
+    app.add_handler(CommandHandler("keys", _allowed_only(cmd_keys)))
+    app.add_handler(CommandHandler("models", _allowed_only(cmd_models)))
+    app.add_handler(CommandHandler("welcome", _allowed_only(cmd_welcome)))
+    app.add_handler(CommandHandler("sticker", _allowed_only(cmd_sticker)))
+    app.add_handler(CommandHandler("stickers", _allowed_only(cmd_stickers)))
+    # Someone joining the group (or the bot itself being added). Not wrapped:
+    # it needs to see a wrong-group add so it can decline politely.
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, _allowed_only(on_text))
+    )
+    app.add_error_handler(on_error)
+    return app
+
+
+# --------------------------------------------------------------------------
+# Webhook mode (Render and other hosts)
+# --------------------------------------------------------------------------
+def webhook_secret() -> str:
+    """
+    The value Telegram signs every webhook request with.
+
+    Derived from the bot token by default, so it is stable across restarts and
+    needs no extra config, but is impossible to guess without the token.
+    """
+    if config.WEBHOOK_SECRET:
+        return config.WEBHOOK_SECRET
+    return hashlib.sha256(config.BOT_TOKEN.encode()).hexdigest()[:48]
+
+
+def webhook_url() -> str:
+    """Full public URL Telegram should POST to, or "" when we cannot know it."""
+    base = config.WEBHOOK_URL
+    if not base:
+        return ""
+    return f"{base}{config.WEBHOOK_PATH}"
+
+
+def _status_blob() -> dict[str, object]:
+    """Live numbers for GET /health. Cheap - no network calls."""
+    return {
+        "mode": "webhook",
+        "bot": config.BOT_NAME,
+        "keys_ready": len(pool.available()),
+        "keys_total": len(pool.keys),
+        "used_today": pool.total_used_today(),
+        "capacity": pool.capacity(),
+        "messages": memory.total_messages(),
+        "model": gemini.last_model_used or "-",
+    }
+
+
+async def _serve_webhook(app: Application) -> None:
+    url = webhook_url()
+    secret = webhook_secret()
+
+    await app.initialize()
+    await app.start()
+
+    # Idempotent: safe on every boot, and it re-points the webhook if the
+    # service URL changed.
+    await app.bot.set_webhook(
+        url=url,
+        secret_token=secret or None,
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+    log.info("webhook set -> %s", url)
+
+    runner = web.AppRunner(
+        webserver.build(
+            app=app, path=config.WEBHOOK_PATH, secret=secret, status=_status_blob
+        )
+    )
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", config.PORT).start()
+    log.info("listening on 0.0.0.0:%d (health at /health)", config.PORT)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, AttributeError, RuntimeError):
+            # Windows has no add_signal_handler for these; Ctrl+C still works
+            # because asyncio.run() cancels the main task.
+            pass
+
+    try:
+        await stop.wait()
+    finally:
+        log.info("shutting down")
+        await runner.cleanup()
+        await app.stop()
+        await app.shutdown()
+
+
+def run_webhook() -> int:
+    url = webhook_url()
+    if not url:
+        print(
+            "\n  BOT_MODE=webhook but there is no public URL to register.\n"
+            "  On Render this comes from RENDER_EXTERNAL_URL automatically.\n"
+            "  Anywhere else, set WEBHOOK_URL=https://your-domain\n"
+        )
+        return 1
+
+    print(
+        f"""
+  ============================================
+    {config.BOT_NAME_SI}  ({config.BOT_NAME})  🌸
+    {site_info.CREDIT_LINE}
+  ============================================
+    mode      : webhook
+    url       : {url}
+    port      : {config.PORT}
+    chats     : {', '.join(str(c) for c in sorted(config.ALLOWED_CHAT_IDS)) or 'any chat'}
+  ============================================
+"""
+    )
+
+    app = build_app(webhook=True)
+    try:
+        asyncio.run(_serve_webhook(app))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+async def _webhook_info() -> None:
+    """Print what Telegram currently has registered."""
+    app = build_app(webhook=True)
+    await app.initialize()
+    try:
+        info = await app.bot.get_webhook_info()
+        print(f"  url             : {info.url or '(none - polling is fine)'}")
+        print(f"  pending updates : {info.pending_update_count}")
+        if info.last_error_message:
+            print(f"  last error      : {info.last_error_message}")
+    finally:
+        await app.shutdown()
+
+
+async def _clear_webhook() -> None:
+    """Remove the webhook so long-polling works again on your PC."""
+    app = build_app(webhook=True)
+    await app.initialize()
+    try:
+        await app.bot.delete_webhook(drop_pending_updates=False)
+        print("  webhook cleared - run.bat (polling) works again")
+    finally:
+        await app.shutdown()
+
+
+def main() -> int:
+    # Small maintenance flags, handy when switching between PC and Render.
+    if "--webhook-info" in sys.argv:
+        asyncio.run(_webhook_info())
+        return 0
+    if "--clear-webhook" in sys.argv:
+        asyncio.run(_clear_webhook())
+        return 0
+
+    problems = config.validate()
+    if problems:
+        print("\n  Configuration problem(s):\n")
+        for p in problems:
+            print(f"   - {p}")
+        print("\n  Fix them in the .env file next to bot.py, then run again.\n")
+        return 1
+
+    if config.BOT_MODE == "webhook":
+        return run_webhook()
+
+    print(
+        f"""
+  ============================================
+    {config.BOT_NAME_SI}  ({config.BOT_NAME})  🌸
+    {site_info.CREDIT_LINE}
+  ============================================
+    site      : {site_info.SITE_URL}
+    channel   : {site_info.CHANNEL_URL}
+    keys      : {len(config.API_KEYS)}
+    models    : {', '.join(config.MODELS)}
+    capacity  : ~{len(config.API_KEYS) * config.DAILY_LIMIT_PER_KEY} replies/day
+    group mode: {config.GROUP_MODE}
+    welcome   : {'on' if config.WELCOME_ENABLED else 'off'}
+    stickers  : {'on - ' + config.STICKER_PACK if config.STICKERS_ENABLED else 'off'}
+    chats     : {', '.join(str(c) for c in sorted(config.ALLOWED_CHAT_IDS)) or 'any chat'}
+  ============================================
+    Ctrl+C to stop
+"""
+    )
+
+    app = build_app()
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nbye 👋")

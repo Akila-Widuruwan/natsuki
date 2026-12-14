@@ -1,0 +1,7 @@
+# Store LF in the repo, which is what the Linux build on Render checks out.
+# Without this, a Windows clone can commit CRLF and .python-version ends up
+# with a trailing \r, which breaks version parsing.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary

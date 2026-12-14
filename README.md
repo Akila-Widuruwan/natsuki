@@ -1,0 +1,469 @@
+# නෙතුකි — Natsuki 🌸
+
+A Sinhala-speaking Telegram chat bot for the **AniLanka Community** anime group.
+
+- Talks **casual spoken Sinhala** (සිංහල අකුරු), not textbook Sinhala
+- Understands **Singlish** and still answers in Sinhala script
+- **Welcomes new group members** with a cute Sinhala greeting
+- **Sends Lucky Star stickers** when she feels expressive, not on every message
+- **Helps with the AniLanka website** — how to watch, request, save, sign in
+- **Rotates Gemini API keys automatically** — when one runs out, dies, or gets
+  rate-limited, the next one takes over mid-request
+- **Falls back across models** if one is retired or unavailable
+- Remembers the last few messages of each chat
+- Costs nothing on Google's free tier
+
+Bot: [@Nethukii_bot](https://t.me/Nethukii_bot) ·
+Site: <https://anilanka.netlify.app> ·
+Channel: [@AniLankaMain](https://t.me/AniLankaMain)
+
+---
+
+## What she does
+
+**Chat.** Anime, manga, recommendations, or just talking — in natural spoken
+Sinhala. She understands Singlish (`machan hondama anime ekak kiyanna`) and
+always answers in Sinhala script.
+
+**Soft, cute voice.** No buddy-slang — `බං`, `බන්`, `මචං`, `මචන්` are banned
+because they make her sound like one of the boys. Rough imperatives are
+softened too: `කාපන්` → `කන්නකෝ`, `බීපන්` → `බොන්නකෝ`, `යාපන්` → `යන්නකෝ`.
+Both rules live in `persona.py` *and* are enforced by a scrubber in `bot.py`,
+so a model slip never reaches the group.
+
+That soft form is deliberately **not** on every reply. Ending every message
+with `-න්නකෝ` sounds syrupy and robotic, so she uses it in roughly a quarter of
+replies, never twice in one message, and the rest end with a statement, a
+question, or a short reaction (`හරි`, `නියමයි`, `හොඳේ`).
+
+**Welcomes new members.** When someone joins the group she greets them by name
+with a warm Sinhala welcome, the site link, and a nudge to say hello. Three
+different greetings rotate so it never looks copy-pasted. Bulk joins are capped
+at three greetings so an alt-account spam wave cannot flood the chat.
+
+**Helps with the site.** She knows every page of AniLanka — watching, searching,
+My List, Google sign-in, the request page, subtitles. Ask `site eke anime ekak
+request karanne kohomada` and she gives the exact link and steps.
+
+**Knows her limits.** She has no database access, so she will never claim a
+specific anime is or isn't on the site. Ask about a title and she sends you a
+search link plus the request page instead of guessing. That is deliberate — a
+confidently wrong answer is worse than an honest one.
+
+**Stays in Sinhala.** Gemini sometimes leaks a word of another language into a
+Sinhala reply (Hebrew `אה`, Vietnamese `bận`, stray Japanese kana). A scrubber
+removes them, keeping the Sinhala text it was glued to.
+
+**Sends stickers.** The [Lucky Star pack](https://t.me/addstickers/luckystarnicole)
+— 120 stickers across 38 moods. She picks one when the moment is emotional and
+skips them for plain how-to answers, so a busy group never gets sticker spam.
+
+---
+
+## Stickers
+
+Ask her directly and she always sends one:
+
+> **you:** sticker ekak ewanna
+> **නෙතුකි:** අන්න මම දැම්මා එකක් 😜 *[sends a sticker]*
+
+Or she chooses one herself when the reply has feeling in it — someone is sad,
+she's embarrassed, she's laughing. She stays quiet for informational answers.
+
+How it works: Gemini is asked to end a reply with `[[sticker:😭]]`. That tag is
+stripped before the message is sent, looked up in the pack, and the matching
+sticker goes out as a separate message. A tag costs **zero extra API calls** —
+Gemini function-calling would have needed a second round trip, doubling quota
+on a free-tier key.
+
+| Behaviour | Result |
+|---|---|
+| Emotional chat (sad, shy, laughing, hyped) | sends a sticker |
+| How-to / link / explanation answers | no sticker |
+| Someone asks for a sticker | always sends, ignores cooldown |
+| Two stickers in a row in one chat | blocked by `STICKER_COOLDOWN` |
+| Emoji not in the pack (`😂`, `🥺`) | mapped to the closest mood it has |
+
+`file_id` values are bot-specific, so the pack is fetched with *this* bot's
+token and cached in `data/stickers_luckystarnicole.json` (refreshed weekly).
+Swap packs by changing `STICKER_PACK` in `.env` — no code changes.
+
+Test it: `/sticker` sends a random one, `/sticker 😭` a specific mood,
+`/stickers` *(admin)* shows pack status.
+
+---
+
+## 1. Get free Gemini keys
+
+1. Go to <https://aistudio.google.com/apikey>
+2. Sign in with any Google account
+3. **Create API key** → copy it
+4. Repeat with more Google accounts to get more keys
+
+Each free key gives roughly **500 requests/day** on `gemini-3.5-flash-lite`.
+Three keys ≈ 1,400 replies a day. That is plenty for a group.
+
+> Keys are per Google account, not per bot. More accounts = more daily quota.
+
+## 2. Add the keys
+
+Open `.env` and paste them, comma separated:
+
+```ini
+GEMINI_API_KEYS=AIzaSyAAA...key1,AIzaSyBBB...key2,AIzaSyCCC...key3
+```
+
+While you are there, set your own Telegram user id so you can use admin
+commands (send `/id` to the bot to find it):
+
+```ini
+ADMIN_USER_IDS=123456789,987654321
+```
+
+And lock the bot to your group. Group ids start with `-100`, and `/id` in the
+group will tell you yours:
+
+```ini
+ALLOWED_CHAT_IDS=-1004345825954
+```
+
+## 3. Verify
+
+```bat
+python check.py
+```
+
+You should see the bot's username and each model reported `[ OK ]`. Then:
+
+```bat
+run.bat
+```
+
+Leave the window open. That is the bot running.
+
+---
+
+## Putting it in your group
+
+1. Add [@Nethukii_bot](https://t.me/Nethukii_bot) to the group
+2. Make it an admin (optional, but recommended so it can read messages)
+
+The bot answers when someone:
+
+- **@mentions** it — `@Nethukii_bot මොකද කරන්නේ`
+- **replies** to one of its messages
+- **calls its name** — `නෙතුකි, anime recommendation එකක් දෙන්න`
+
+This is `GROUP_MODE=mention`, the default. Telegram's privacy mode is already
+on for this bot, which is exactly what mention mode needs.
+
+**Want it to answer everything?** Turn off privacy mode in @BotFather
+(`/setprivacy` → Disable), then set `GROUP_MODE=always` in `.env`. Be careful:
+free quota disappears fast if a busy group triggers it on every message.
+
+---
+
+## Locking her to one group
+
+`ALLOWED_CHAT_IDS` is the whitelist. With it set, the bot is **deaf everywhere
+else** — no replies, no welcomes, no stickers, no commands, no quota spent.
+
+```ini
+ALLOWED_CHAT_IDS=-1004345825954
+```
+
+Group ids are negative and start with `-100`. To find one, send `/id` in the
+group; that command is never blocked, so you can always discover an id.
+
+Two deliberate exceptions:
+
+- **`/id` works in every chat.** It is how you discover a chat id, and it costs
+  nothing — it just echoes back the ids of whoever asked.
+- **Admins keep private-chat access**, so you can run `/stats` and `/keys` in a
+  DM instead of in front of the whole group. This needs `ADMIN_USER_IDS` set;
+  a stranger's DM is ignored like any other blocked chat.
+
+If someone adds her to a group that is not on the list, she says one line —
+"මම AniLanka group එකේ විතරයි ඉන්නේ" with the site link — and then goes silent
+there permanently. Nothing else is sent, and nothing is retried.
+
+Leave `ALLOWED_CHAT_IDS` empty to disable the lock entirely while testing.
+
+---
+
+## Deploy to Render
+
+This is set up and ready — `render.yaml` and `.python-version` are in the repo.
+
+**Read this part first.** Render's Free plan is not a hosting tier for a bot
+that must always answer:
+
+| Free plan behaviour | What it means for Natsuki |
+|---|---|
+| Spins down after **15 min** with no inbound traffic | She goes offline when the group is quiet |
+| Takes **~1 min** to wake up | First message after idle is slow; Telegram retries it |
+| **Ephemeral** filesystem | `data/natsuki.db` is wiped on every restart — **conversation memory resets** |
+| **No persistent disks** on Free | Cannot fix the above without paying |
+| **No Free background workers** | Cannot run plain polling, hence webhook mode |
+| **750 instance hours/month** | A 31-day month is 744 h, so 24/7 barely fits and nothing is left over |
+
+That last row is the important one: keeping her awake around the clock uses
+essentially your entire free allowance.
+
+### Why webhook mode
+
+A polling bot only makes *outbound* calls, so nothing would ever wake a spun-down
+service — she would be deaf with no way back. Telegram posting to a webhook is
+inbound traffic, which is exactly the signal Render wakes up for. So `bot.py`
+supports both modes and `render.yaml` sets `BOT_MODE=webhook`.
+
+Locally nothing changes: `BOT_MODE` defaults to `polling`, so `run.bat` works
+exactly as before.
+
+### Steps
+
+1. **Push the repo to GitHub** (Render deploys from Git):
+
+   ```bat
+   git init
+   git add .
+   git commit -m "Natsuki"
+   gh repo create natsuki --private --source=. --push
+   ```
+
+   `.env` is git-ignored, so your token and keys stay out of the repo.
+
+2. **Render → New → Blueprint**, pick the repo, **Apply**.
+
+3. Render asks for four values (`sync: false` in `render.yaml`):
+   `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEYS`, `ADMIN_USER_IDS`, `ALLOWED_CHAT_IDS`.
+   Paste the same values you have in `.env`.
+
+4. Wait for the build. The log should show `webhook set -> https://...` and
+   `listening on 0.0.0.0:10000`.
+
+5. Open `https://<your-service>.onrender.com/health` — JSON means it is alive.
+
+### Stop your local bot first
+
+Telegram allows either polling or a webhook, **not both**. If `run.bat` is still
+running you get `Conflict: can't use getUpdates method while webhook is active`.
+Close the local window once Render is live.
+
+Going back to running on your PC:
+
+```bat
+python bot.py --clear-webhook     :: removes it, run.bat works again
+python bot.py --webhook-info      :: shows what Telegram currently has
+```
+
+### Keeping her awake (optional)
+
+Render spins a Free service down after 15 idle minutes. Any HTTP request wakes
+it. Point a free uptime pinger at the health URL every 10 minutes:
+
+- [UptimeRobot](https://uptimerobot.com) — free monitor, 5-minute interval
+- [cron-job.org](https://cron-job.org) — free, runs every minute if you want
+
+Monitor URL: `https://<your-service>.onrender.com/health`
+
+Remember the 750-hour ceiling above. If you would rather not spend it, skip the
+pinger and accept that the first message after a quiet spell takes about a
+minute while she boots.
+
+### The honest recommendation
+
+For a group that expects an instant reply, **$7/month for a paid instance** (no
+spin-down, always warm, plus a persistent disk for memory) is the clean answer.
+The free tier works, but treat it as "usually online" rather than "always
+online". Running her on your own PC with `run.bat` is still the only free option
+that is genuinely always-on.
+
+### Deploy checklist
+
+- [ ] Local bot window closed (avoids the getUpdates conflict)
+- [ ] `ALLOWED_CHAT_IDS` and `ADMIN_USER_IDS` set in Render, not just locally
+- [ ] `/health` returns JSON
+- [ ] `/id` in the group replies (proves the webhook is delivering)
+- [ ] Memory resets on redeploy — expected, not a bug
+
+---
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/start` | Greeting + how to talk to it |
+| `/site` | AniLanka links (site, request, my list, channel) |
+| `/sticker` | Send a sticker (`/sticker 😭` for a specific mood) |
+| `/help` | Command list |
+| `/reset` | Forget this chat's conversation history |
+| `/ping` | Is it alive, how many keys are ready |
+| `/id` | Your user id and the chat id |
+| `/stats` | *(admin)* usage, quota used today |
+| `/keys` | *(admin)* status of every API key |
+| `/models` | *(admin)* model fallback chain |
+| `/welcome` | *(admin)* preview the welcome message |
+| `/stickers` | *(admin)* sticker pack status |
+
+---
+
+## How the failover actually works
+
+Free Gemini keys fail in three different ways, and each needs a different
+response. The bot handles all of them:
+
+| What Google returns | What it means | What the bot does |
+|---|---|---|
+| `429` per-minute | key is fine, just busy | cool that key for the retry delay, use the next key |
+| `429` per-day | key is done until tomorrow | park it until the next UTC day, use the next key |
+| `401` / `403` invalid | key is revoked or wrong | mark it dead for this run, never touch it again |
+| `404` model | that model is not available | skip the whole model, move down the chain |
+| `503` overloaded | Google is having a moment | short backoff, try another key |
+
+Model chain, tried in order (all four verified live on 2026-12-14):
+
+```
+gemini-3.5-flash-lite  ->  gemini-3.1-flash-lite  ->  gemini-flash-lite-latest  ->  gemini-3.5-flash
+   500 req/day             500 req/day              alias, auto-updates            20 req/day
+```
+
+`gemini-3.5-flash-lite` is the right primary: on the free tier it allows
+**500 requests/day**, while the full `3.x Flash` models allow only **20/day**.
+It is also the cheapest per token, the lowest latency (~1.8s), and produced the
+most natural colloquial Sinhala of the models tested — `3.1-flash-lite` drifts
+slightly formal by comparison.
+
+> `gemini-2.5-flash-lite` still appears in Google's model list but returns
+> `404 NOT_FOUND` on generate, so it has been removed from the chain.
+
+Keys are picked **least-used-first**, so all your keys drain evenly instead of
+burning the first one to death before touching the second.
+
+Run `python selftest.py` to watch all of this simulated offline — no keys
+needed, 8 scenarios, all should pass.
+
+---
+
+## Settings reference (`.env`)
+
+| Setting | Default | Notes |
+|---|---|---|
+| `ALLOWED_CHAT_IDS` | empty | whitelist of chats; empty = every chat. **Set this in production.** |
+| `ADMIN_USER_IDS` | empty | who can run `/stats`, `/keys`, `/models`, `/welcome`, `/stickers` |
+| `GEMINI_API_KEYS` | — | comma separated, add as many as you like |
+| `GEMINI_MODELS` | 3.5-lite → 3.1-lite → lite-latest → 3.5-flash | fallback order |
+| `GEMINI_THINKING` | `low` | `off` = fastest/cheapest, `default` = let Google decide |
+| `SITE_URL` | `https://anilanka.netlify.app` | the site she helps with |
+| `CHANNEL_URL` | `https://t.me/AniLankaMain` | update channel |
+| `COMMUNITY` | `AniLanka Community` | shown in `/start` and welcomes |
+| `WELCOME_ENABLED` | `true` | greet new group members |
+| `STICKERS_ENABLED` | `true` | send stickers |
+| `STICKER_PACK` | `luckystarnicole` | pack name from `t.me/addstickers/<name>` |
+| `STICKER_COOLDOWN` | `60` | seconds between unprompted stickers per chat |
+| `GROUP_MODE` | `mention` | or `always` |
+| `TRIGGER_WORDS` | `natsuki,නෙතුකි,නට්සුකි` | names that wake it up |
+| `MAX_HISTORY_MESSAGES` | `16` | context kept per chat |
+| `USER_COOLDOWN` | `6` | seconds between one person's requests |
+| `CHAT_COOLDOWN` | `1.5` | seconds between answers in a chat |
+| `DAILY_LIMIT_PER_KEY` | `470` | stay just under Google's 500 so it degrades politely |
+| `BOT_MODE` | `polling` | `webhook` when hosted; `render.yaml` sets this for you |
+| `PORT` | `10000` | webhook mode only; Render injects it |
+| `WEBHOOK_URL` | from `RENDER_EXTERNAL_URL` | public base URL, webhook mode only |
+| `WEBHOOK_PATH` | `/telegram` | path Telegram posts to |
+| `WEBHOOK_SECRET` | derived from the token | signs every webhook request |
+
+Tuning the personality is done in `persona.py`. All the Sinhala language rules
+live at the top of that file.
+
+Changing what she knows about the site is done in `anilanka.py` — the
+`KNOWLEDGE` block and the welcome message templates. Edit a page list, add a
+feature, or reword a greeting and it takes effect on the next restart.
+
+---
+
+## Files
+
+```
+bot.py        main app - handlers, triggers, rate limits, new-member welcomes
+gemini.py     API client, key rotation, model fallback, error classification
+persona.py    Natsuki's character + Sinhala language rules
+anilanka.py   site knowledge, branding, welcome message templates
+stickers.py   sticker pack loading, emoji->sticker lookup, tag parsing
+memory.py     SQLite conversation history
+config.py     .env loading and validation
+check.py      health check: token + keys + models
+selftest.py   offline simulation of every failover path
+livetest.py   run the real pipeline without Telegram, see her replies
+test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
+test_scope.py chat whitelist + admin tests (locked-group behaviour)
+test_webhook.py webhook server tests (secret, routes, update queue)
+webserver.py  the HTTP server used when hosted: /health + the webhook route
+render.yaml   Render Blueprint - one-click deploy
+run.bat       start the bot on Windows
+data/         created automatically - database and logs
+```
+
+Test without touching Telegram:
+
+```bat
+python selftest.py          :: 8 failover scenarios, no keys needed
+python test_clean.py        :: output scrubber, no keys needed
+python test_scope.py        :: chat lock, no keys needed
+python test_webhook.py      :: webhook server, no keys needed
+python livetest.py          :: full pipeline, prints her replies
+python livetest.py "ඔයාට කොහොමද"   :: ask one thing
+```
+
+---
+
+## Troubleshooting
+
+**`[FAIL] No model answered`**
+The key is wrong, or the project behind it does not have the Generative
+Language API enabled. Create a fresh key at aistudio.google.com and try again.
+Make sure there is no trailing space when pasting into `.env`.
+
+**Bot is online but silent in the group**
+Two things cause this, check in order:
+
+1. `ALLOWED_CHAT_IDS` does not contain this group's id. Send `/id` — that
+   command is never blocked — and compare. Remember group ids are negative.
+2. Privacy mode is on, so it only sees messages that mention it, reply to it,
+   or are commands. That is intended for `GROUP_MODE=mention`. Use
+   `@Nethukii_bot` or call it by name.
+
+**She said "මෙතන මට වැඩ කරන්න බෑ" and went quiet**
+She was added to a group that is not in `ALLOWED_CHAT_IDS`. Either add that id
+to the list, or leave her in the main group only.
+
+**`අදට මගේ AI quota ඉවරයි`**
+Every key hit its daily limit. Add more keys, or wait for the UTC reset.
+
+**`Conflict: can't use getUpdates method while webhook is active`**
+A webhook is registered, so polling refuses to start. Either you are running
+`run.bat` while Render is also live (close one), or you switched back to your PC
+without clearing it: `python bot.py --clear-webhook`.
+
+**Render deploy fails, or the service starts then goes unhealthy**
+The health check is `/health`. If that 404s or errors, Render marks the deploy
+bad. Check the logs for `webhook set ->` and `listening on 0.0.0.0:10000`. A
+missing `WEBHOOK_URL`/`RENDER_EXTERNAL_URL` exits early with a clear message
+instead of starting half-broken.
+
+**Bot answers locally but is dead on Render**
+Almost always `ALLOWED_CHAT_IDS`: the values in `.env` do not reach Render. Set
+them in the dashboard under Environment. `/id` works even in a blocked chat, so
+you can always confirm the id.
+
+**Sinhala shows as boxes in the console window**
+Cosmetic only — the bot is fine. `run.bat` already switches the console to
+UTF-8; if it persists, change the console font to Nirmala UI or Consolas.
+
+---
+
+## Note on the token
+
+`.env` holds your bot token and API keys. It is listed in `.gitignore`, so it
+will not be committed if you push this to git. Do not share it — anyone with
+the token controls the bot.

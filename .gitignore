@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.env
+api keys.txt
+data/
+*.db
+*.log
+.venv/
+.workbuddy-ai/
