@@ -158,13 +158,6 @@ SITE_URL = (os.getenv("SITE_URL") or "https://anilanka.netlify.app").strip().rst
 CHANNEL_URL = (os.getenv("CHANNEL_URL") or "https://t.me/AniLankaMain").strip()
 COMMUNITY = (os.getenv("COMMUNITY") or "AniLanka Community").strip()
 
-# The site's own Supabase project, read-only. Episodes (and their subtitle
-# tracks) are publicly readable through RLS and the `subtitles` storage bucket
-# is public, so the bot only ever needs the public anon key - never the
-# service-role key. Used by subtitles.py to fetch subtitle files on request.
-SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
-SUPABASE_ANON_KEY = (os.getenv("SUPABASE_ANON_KEY") or "").strip()
-
 # --------------------------------------------------------------------------
 # Behaviour
 # --------------------------------------------------------------------------
@@ -174,7 +167,7 @@ BOT_NAME_SI = (os.getenv("BOT_NAME_SI") or "නෙතුකි").strip()
 # Bumped when behaviour changes, so /ping can tell you which copy is running.
 # Useful when the same bot lives on a PC and a host and you are not sure which
 # one answered.
-BOT_VERSION = "1.11"
+BOT_VERSION = "1.10"
 
 # Greet people who join a group.
 WELCOME_ENABLED = (os.getenv("WELCOME_ENABLED") or "true").strip().lower() not in {

@@ -47,17 +47,16 @@ REQUEST_TIMEOUT = 8.0
 _CACHE: dict[str, tuple[float, list[dict] | None]] = {}
 
 # The model asks for a lookup by writing this on its own line.
-#   [[site:Title]]                    -> is this anime on the site?
-#   [[genre:Action]]                  -> which anime of this genre are on the site?
-#   [[sub:Title | S1 | E3 | Sinhala]] -> send me this episode's subtitle file
+#   [[site:Title]]   -> is this anime on the site?
+#   [[genre:Action]] -> which anime of this genre are on the site?
 TAG_RE = re.compile(
-    r"\[\[\s*(site|anime|genre|sub)\s*[:：]\s*([^\]\n]{1,200})\s*\]{0,2}",
+    r"\[\[\s*(site|anime|genre)\s*[:：]\s*([^\]\n]{1,80})\s*\]{0,2}",
     re.IGNORECASE,
 )
 
 
 class Request(NamedTuple):
-    kind: str   # "site", "genre" or "sub"
+    kind: str   # "site" or "genre"
     value: str
 
 
@@ -110,8 +109,7 @@ def search_url(query: str) -> str:
 # --------------------------------------------------------------------------
 def split_request(text: str) -> tuple[str, Request | None]:
     """
-    Pull a `[[site:Title]]`, `[[genre:Action]]` or `[[sub:...]]` request out of
-    a reply.
+    Pull a `[[site:Title]]` or `[[genre:Action]]` request out of a reply.
 
     Returns (clean_text, Request or None). Mirrors stickers.split_tag: a tag
     the model forgot to close is still removed so it can never reach the chat.
@@ -126,9 +124,7 @@ def split_request(text: str) -> tuple[str, Request | None]:
         request = Request("site" if kind == "anime" else kind, match.group(2).strip())
 
     clean = TAG_RE.sub("", text) if match else text
-    clean = re.sub(
-        r"\[\[\s*(?:site|anime|genre|sub)[^\n]*", "", clean, flags=re.IGNORECASE
-    )
+    clean = re.sub(r"\[\[\s*(?:site|anime|genre)[^\n]*", "", clean, flags=re.IGNORECASE)
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
     return clean, request
 

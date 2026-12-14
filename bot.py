@@ -11,7 +11,6 @@ import asyncio
 import functools
 import hashlib
 import html
-import io
 import logging
 import os
 import random
@@ -25,7 +24,6 @@ from aiohttp import web
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputFile,
     LinkPreviewOptions,
     Update,
 )
@@ -44,7 +42,6 @@ import catalog
 import config
 import persona
 import stickers
-import subtitles
 import webserver
 from gemini import (
     AllKeysExhausted,
@@ -516,45 +513,6 @@ async def _send_photo(msg, text: str, image: str, buttons=None) -> bool:
     return True
 
 
-async def _send_document(
-    msg, text: str, data: bytes, filename: str, buttons=None
-) -> bool:
-    """
-    Send a subtitle file as a Telegram document with the reply as its caption.
-
-    Returns False if Telegram refused the upload, so the caller can fall back to
-    plain text - a failed file must never swallow the answer.
-    """
-    caption, rest = _split_caption(text)
-
-    async def _input() -> InputFile:
-        # A fresh stream per attempt: the first try may have consumed the old one.
-        return InputFile(io.BytesIO(data), filename=filename)
-
-    try:
-        await msg.reply_document(
-            document=await _input(),
-            caption=caption,
-            reply_markup=_keyboard(buttons),
-            do_quote=True,
-        )
-    except TypeError:
-        # Signature drift between PTB versions.
-        try:
-            await msg.reply_document(
-                document=await _input(), caption=caption
-            )
-        except Exception as exc:
-            log.warning("subtitle send failed: %s", exc)
-            return False
-    except Exception as exc:
-        log.warning("subtitle send failed: %s", exc)
-        return False
-    if rest:
-        await _send(msg, rest)
-    return True
-
-
 async def _typing(chat, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
@@ -754,7 +712,6 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         lookup = None
         fallback = ""
         buttons: list[list[tuple[str, str]]] = []
-        document = None
         if request:
             # Answer instantly with a placeholder - the lookup plus the second
             # generation take a few seconds and silence looks like a dud.
@@ -774,21 +731,6 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
                     block = catalog.genre_prompt_block(request.value, genre)
                     buttons = catalog.genre_buttons(genre)
                     fallback = catalog.fallback_text("genre", request.value, genre)
-                elif request.kind == "sub":
-                    sub = await subtitles.resolve(request.value)
-                    log.info(
-                        "subtitle lookup value=%r reason=%s hit=%s ep=%s file=%s",
-                        request.value,
-                        sub["reason"],
-                        (sub.get("hit") or {}).get("title"),
-                        sub["req"].episode,
-                        sub["filename"] or "-",
-                    )
-                    block = subtitles.prompt_block(sub)
-                    buttons = subtitles.buttons_for(sub)
-                    fallback = subtitles.fallback_caption(sub)
-                    document = sub.get("file")
-                    lookup = sub.get("lookup")
                 else:
                     lookup = await catalog.lookup(request.value)
                     log.info(
@@ -860,15 +802,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         if text:
             sent = False
             image = ((lookup or {}).get("hit") or {}).get("image")
-            if document is not None:
-                # A file cannot be edited into a text message, so the placeholder
-                # goes and the subtitle document takes its place.
-                await _drop_loading(loading)
-                loading = None
-                sent = await _send_document(
-                    msg, text, document[0], document[1], buttons
-                )
-            elif image:
+            if image:
                 # The banner turns the reply into a card. A text message cannot
                 # be edited into a photo, so the placeholder goes and the photo
                 # takes its place.

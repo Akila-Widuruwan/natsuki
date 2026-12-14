@@ -95,12 +95,6 @@ class FakeMessage:
         self.notes.append("[sticker 🤔 while thinking]")
         return _Sticker()
 
-    async def reply_document(self, document=None, caption=None, **kwargs) -> None:
-        # A subtitle file goes out as a document with the reply as its caption.
-        _collect_buttons(kwargs, self.buttons)
-        name = getattr(document, "filename", None) or "file"
-        self.sent.append(f"[file {name}] {caption or ''}")
-
     async def edit_text(self, text: str, **kwargs) -> None:
         if self.sent:
             self.sent[-1] = text
