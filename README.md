@@ -244,6 +244,36 @@ exactly as before.
 
 5. Open `https://<your-service>.onrender.com/health` — JSON means it is alive.
 
+### If you use "New → Web Service" instead of Blueprint
+
+`render.yaml` is only read by the **Blueprint** flow. A plain Web Service asks
+you to type everything, so use these values:
+
+| Field | Value |
+|---|---|
+| Language | `Python 3` |
+| Build Command | `pip install -r requirements.txt` |
+| **Start Command** | `python -u bot.py` |
+| Health Check Path | `/health` |
+| Instance Type | `Free` |
+
+`-u` is not cosmetic: without it Python buffers stdout and Render's log stays
+empty for minutes, which makes a failing deploy look like a hanging one.
+
+Then set these **five** environment variables. Miss `BOT_MODE` and the service
+starts in polling mode — it will spin down and never wake up again:
+
+```ini
+BOT_MODE=webhook
+TELEGRAM_BOT_TOKEN=9094961357:AA...
+GEMINI_API_KEYS=key1,key2,key3
+ADMIN_USER_IDS=1940743417,1864182158
+ALLOWED_CHAT_IDS=-1004345825954
+```
+
+Everything else has a working default in `config.py`, so you do not need to copy
+your whole `.env`. Do not set `PORT` — Render injects it, and the bot reads it.
+
 ### Stop your local bot first
 
 Telegram allows either polling or a webhook, **not both**. If `run.bat` is still

@@ -63,9 +63,11 @@ API_KEYS = _csv("GEMINI_API_KEYS")
 # Tried left to right. If one model 404s on every key we move to the next.
 # gemini-3.5-flash-lite is the sweet spot: 15 RPM / 250K TPM / 500 req per day
 # on the free tier, which is 25x the daily allowance of plain 3.x Flash.
+# gemini-2.5-flash-lite is retired and answers 404 - do not put it back.
 MODELS = _csv(
     "GEMINI_MODELS",
-    "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite,gemini-3.1-flash-lite,"
+    "gemini-flash-lite-latest,gemini-3.5-flash",
 )
 
 # "off"    -> no thinking (fastest, cheapest)
