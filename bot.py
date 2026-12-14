@@ -21,7 +21,12 @@ import time
 from logging.handlers import RotatingFileHandler
 
 from aiohttp import web
-from telegram import LinkPreviewOptions, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Update,
+)
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
@@ -301,14 +306,31 @@ def _chunks(text: str, size: int = config.MAX_TELEGRAM_CHARS) -> list[str]:
     return out or [text[:size]]
 
 
-async def _send(msg, text: str) -> None:
+def _keyboard(buttons: list[list[tuple[str, str]]] | None):
+    """Turn (label, url) rows into a Telegram inline keyboard."""
+    if not buttons:
+        return None
+    rows = [
+        [InlineKeyboardButton(text=label, url=url) for label, url in row]
+        for row in buttons
+        if row
+    ]
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def _send(
+    msg,
+    text: str,
+    buttons: list[list[tuple[str, str]]] | None = None,
+) -> None:
     """Reply in chunks, quoting the original when Telegram allows it."""
-    for i, part in enumerate(_chunks(text)):
-        if not part.strip():
-            continue
+    parts = [p for p in _chunks(text) if p.strip()]
+    for i, part in enumerate(parts):
         kwargs = {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
         if i == 0:
             kwargs["do_quote"] = True
+        if buttons and i == len(parts) - 1:
+            kwargs["reply_markup"] = _keyboard(buttons)
         try:
             await msg.reply_text(part, **kwargs)
         except TypeError:
@@ -316,6 +338,84 @@ async def _send(msg, text: str) -> None:
             await msg.reply_text(part)
         except BadRequest:
             await msg.reply_text(part)
+
+
+# --------------------------------------------------------------------------
+# "One sec, checking" placeholder
+# --------------------------------------------------------------------------
+# A catalogue lookup plus a second generation takes a few seconds. Silence for
+# that long reads as "she ignored me", so we post a placeholder immediately and
+# turn it into the real answer when the lookup lands.
+_LOADING_BASE = "පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා බලන්නම්"
+_SPIN = ("⏳", "⌛")
+
+
+async def _send_loading(msg):
+    """Post the placeholder. Returns the Message, or None if it could not be sent."""
+    try:
+        return await msg.reply_text(
+            f"{_LOADING_BASE} {_SPIN[0]}",
+            do_quote=True,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception as exc:
+        log.warning("loading message failed: %s", exc)
+        return None
+
+
+async def _spin_loading(message, stop: asyncio.Event) -> None:
+    """Flip the hourglass while we work. Telegram has no native spinner."""
+    i = 0
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1.2)
+            return
+        except asyncio.TimeoutError:
+            pass
+        i += 1
+        try:
+            await message.edit_text(f"{_LOADING_BASE} {_SPIN[i % 2]}")
+        except Exception:
+            # Message deleted, or rate limited - just stop animating.
+            return
+
+
+async def _finish_loading(loading, text: str, buttons) -> bool:
+    """Turn the placeholder into the final answer. False means 'send a new one'."""
+    if loading is None:
+        return False
+    try:
+        await loading.edit_text(
+            text,
+            reply_markup=_keyboard(buttons),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return True
+    except Exception as exc:
+        log.warning("could not edit loading message: %s", exc)
+        return False
+
+
+async def _drop_loading(loading) -> None:
+    """Remove the placeholder when there is nothing to replace it with."""
+    if loading is None:
+        return
+    try:
+        await loading.delete()
+    except Exception:
+        pass
+
+
+async def _stop_spinner(spinner, event: asyncio.Event) -> None:
+    """Stop the hourglass flip before the placeholder is edited or deleted."""
+    event.set()
+    if spinner is None:
+        return
+    spinner.cancel()
+    try:
+        await spinner
+    except (asyncio.CancelledError, Exception):
+        pass
 
 
 async def _typing(chat, stop: asyncio.Event) -> None:
@@ -488,6 +588,9 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
 
     stop = asyncio.Event()
     typing_task = asyncio.create_task(_typing(chat, stop))
+    loading = None
+    spinner = None
+    spin_stop = asyncio.Event()
 
     try:
         history = memory.history(chat.id)
@@ -506,30 +609,46 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         text, site_query = catalog.split_tag(text)
         lookup = None
         if site_query:
-            lookup = await catalog.lookup(site_query)
-            log.info(
-                "site lookup q=%r ok=%s hit=%s",
-                site_query,
-                lookup["ok"],
-                (lookup["hit"] or {}).get("title"),
-            )
-            text = await gemini.generate(
-                system=system + catalog.prompt_block(site_query, lookup),
-                history=history,
-                user_text=prompt[:4000],
-            )
-            text = _tidy(text)
-            # She was told not to, but strip a repeated tag just in case.
-            text, _ = catalog.split_tag(text)
+            # Answer instantly with a placeholder - the lookup plus the second
+            # generation take a few seconds and silence looks like a dud.
+            loading = await _send_loading(msg)
+            if loading is not None:
+                spinner = asyncio.create_task(_spin_loading(loading, spin_stop))
+            try:
+                lookup = await catalog.lookup(site_query)
+                log.info(
+                    "site lookup q=%r ok=%s hit=%s",
+                    site_query,
+                    lookup["ok"],
+                    (lookup["hit"] or {}).get("title"),
+                )
+                text = await gemini.generate(
+                    system=system + catalog.prompt_block(site_query, lookup),
+                    history=history,
+                    user_text=prompt[:4000],
+                )
+                text = _tidy(text)
+                # She was told not to, but strip a repeated tag just in case.
+                text, _ = catalog.split_tag(text)
+            finally:
+                await _stop_spinner(spinner, spin_stop)
+                spinner = None
 
         # Pull the [[sticker:😅]] tag out before anything is shown.
         text, sticker_emoji = stickers.split_tag(text)
 
-        # The link is the point of a site lookup, so never trust the model to
-        # have kept it - if it dropped the URL, put it back.
-        text = catalog.ensure_link(text, (lookup or {}).get("hit"))
+        # Links ride on the keyboard, where the model cannot drop or misspell
+        # them. Drop the same URLs from the text so they are not shown twice.
+        buttons = catalog.buttons_for(lookup)
+        if buttons:
+            text = catalog.strip_links(
+                text, [url for row in buttons for _, url in row]
+            )
+        else:
+            text = catalog.ensure_link(text, (lookup or {}).get("hit"))
 
         if not text and not sticker_emoji:
+            await _drop_loading(loading)
             await _send(msg, persona.MSG_EMPTY)
             return
 
@@ -539,7 +658,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         memory.bump("replies")
 
         if text:
-            await _send(msg, text)
+            # The placeholder becomes the answer: no second message, no
+            # leftover "checking" bubble in the chat.
+            if not await _finish_loading(loading, text, buttons):
+                await _send(msg, text, buttons=buttons)
+        elif loading is not None:
+            await _drop_loading(loading)
 
         if sticker_emoji and await _maybe_sticker(msg, chat.id, sticker_emoji, prompt):
             log.info("sticker chat=%s emoji=%s", chat.id, sticker_emoji)
@@ -550,17 +674,22 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         )
 
     except ContentBlocked:
+        await _drop_loading(loading)
         await _send(msg, persona.MSG_BLOCKED)
     except AllKeysExhausted as exc:
         log.warning("all keys exhausted: %s", exc)
+        await _drop_loading(loading)
         await _send(msg, persona.MSG_QUOTA)
     except asyncio.TimeoutError:
         log.warning("gemini timeout")
+        await _drop_loading(loading)
         await _send(msg, persona.MSG_ERROR)
     except Exception:
         log.exception("generation failed")
+        await _drop_loading(loading)
         await _send(msg, persona.MSG_ERROR)
     finally:
+        await _stop_spinner(spinner, spin_stop)
         stop.set()
         typing_task.cancel()
         try:

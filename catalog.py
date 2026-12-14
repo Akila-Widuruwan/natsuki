@@ -228,14 +228,67 @@ def ensure_link(text: str, hit: dict | None) -> str:
     """
     Make sure the page link is actually in the reply.
 
-    The link is the whole point of a lookup, and a model that forgets it or
-    mangles it makes the feature useless. If the URL is missing, append it.
+    Only used when no button could be attached. With buttons the link is
+    carried by the keyboard instead, which the model cannot drop.
     """
     if not hit or not hit.get("url"):
         return text
     if hit["url"] in text:
         return text
     return f"{text}\n{hit['url']}".strip()
+
+
+def buttons_for(result: dict | None) -> list[list[tuple[str, str]]]:
+    """
+    Inline URL buttons for a lookup result.
+
+    A tappable button beats a URL pasted into a chat message on a phone, and
+    unlike generated text it can never be dropped or misspelled by the model.
+    Rows are lists of (label, url) pairs.
+    """
+    if not result:
+        return []
+
+    query = result.get("query") or ""
+
+    if not result.get("ok"):
+        return [[("🔍 Site එකේ search කරන්න", search_url(query))]]
+
+    hit = result.get("hit")
+    if not hit:
+        return [[
+            ("🔍 Site එකේ search කරන්න", search_url(query)),
+            ("📝 Request කරන්න", REQUEST_URL),
+        ]]
+
+    rows: list[list[tuple[str, str]]] = [[("🎬 Anime එක බලන්න", hit["url"])]]
+    # Other seasons / movies that matched are one tap away instead of a search.
+    for other in (result.get("others") or [])[:3]:
+        title = other["title"]
+        label = title if len(title) <= 28 else title[:27].rstrip() + "…"
+        rows.append([(f"🎬 {label}", other["url"])])
+    return rows
+
+
+def strip_links(text: str, urls: list[str]) -> str:
+    """
+    Remove URLs that are now carried by buttons, so the link is not shown twice.
+
+    Returns the tidied text, or the original if removing them would leave
+    nothing to say.
+    """
+    cleaned = text
+    for url in urls:
+        if url and url in cleaned:
+            cleaned = cleaned.replace(url, "")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = re.sub(r"\s+([,.!?…])", r"\1", cleaned)
+    # "මෙන්න link එක: <url>" would otherwise be left hanging on its colon.
+    cleaned = re.sub(r"\s*[:：\-–—]\s*$", "", cleaned)
+    cleaned = cleaned.strip()
+    return cleaned or text
 
 
 # --------------------------------------------------------------------------
@@ -251,16 +304,20 @@ def prompt_block(query: str, result: dict) -> str:
 
     if not result.get("ok"):
         lines.append("The site search could not be reached just now.")
-        lines.append("Tell the user you could not check at the moment, and give them this link:")
-        lines.append(f"  {search_url(query)}")
+        lines.append(
+            "Tell the user you could not check at the moment. A search button is "
+            "attached to your reply - do NOT paste the URL into your text."
+        )
+        lines.append(f"Search page: {search_url(query)}")
         lines.append("Do NOT say whether the title is or is not on the site.")
     elif not result.get("hit"):
         lines.append("ON THE SITE: NO - nothing in the catalogue matches this title.")
         lines.append(f"Search page: {search_url(query)}")
         lines.append(f"Request page: {REQUEST_URL}")
         lines.append(
-            "Tell the user it is not on the site right now, gently. Give the search "
-            "link, and mention they can request it on the request page."
+            "Tell the user it is not on the site right now, gently. The search "
+            "and request links are attached as buttons, so do NOT paste the URLs "
+            "into your text - just mention that they can search or request it."
         )
     else:
         hit = result["hit"]
@@ -299,8 +356,9 @@ def prompt_block(query: str, result: dict) -> str:
                 lines.append(f"  - {other['title']} -> {other['url']}")
 
         lines.append(
-            "Tell the user it IS on the site and include the page link EXACTLY as "
-            "written above. You may mention the episode count or year."
+            "Tell the user it IS on the site. The page link is attached to your "
+            "reply as a tappable button automatically, so do NOT paste the URL "
+            "into your text. You may mention the episode count or year."
         )
 
     lines.append("The lookup is already done - do NOT write another [[site:...]] tag.")

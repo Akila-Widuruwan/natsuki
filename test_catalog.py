@@ -293,6 +293,94 @@ def test_urls() -> None:
     check("endpoint is the site's own api", catalog.SEARCH_ENDPOINT.endswith("/api/search"), True)
 
 
+def test_buttons() -> None:
+    print("\nURL buttons")
+
+    hit = catalog._shape(SAMPLE[1])
+    other = catalog._shape(SAMPLE[0])
+
+    rows = catalog.buttons_for({"ok": True, "query": "Witch Hat Atelier",
+                                "hit": hit, "others": [other], "loose": False})
+    check("found -> one button per row", len(rows), 2)
+    check("first button opens the anime page", rows[0][0][1], hit["url"])
+    check("label mentions watching", "බලන්න" in rows[0][0][0], True)
+    check("other matches get their own button", rows[1][0][1], other["url"])
+
+    rows = catalog.buttons_for({"ok": True, "query": "Naruto",
+                                "hit": None, "others": [], "loose": False})
+    check("not found -> two buttons", len(rows[0]), 2)
+    check("not found -> search url", "/search?q=Naruto" in rows[0][0][1], True)
+    check("not found -> request url", rows[0][1][1].endswith("/request"), True)
+
+    rows = catalog.buttons_for({"ok": False, "query": "Naruto",
+                                "hit": None, "others": [], "loose": False})
+    check("unreachable -> search only", len(rows[0]), 1)
+    check("unreachable -> search url", "/search?q=Naruto" in rows[0][0][1], True)
+
+    check("no lookup -> no buttons", catalog.buttons_for(None), [])
+
+    # Many matches must not turn into a wall of buttons.
+    many = [catalog._shape({"id": i, "title": f"Title {i}"}) for i in range(1, 9)]
+    rows = catalog.buttons_for({"ok": True, "query": "Title",
+                                "hit": many[0], "others": many[1:], "loose": False})
+    check("other matches capped", len(rows), 4)
+
+    # Long titles are shortened so the button stays readable.
+    long_title = catalog._shape({"id": 5, "title": "A Very Long Anime Title That Goes On And On Forever"})
+    rows = catalog.buttons_for({"ok": True, "query": "x", "hit": hit,
+                                "others": [long_title], "loose": False})
+    check("long title truncated", len(rows[1][0][0]) <= 34, True)
+    check("long title ends with ellipsis", rows[1][0][0].endswith("…"), True)
+
+
+def test_strip_links() -> None:
+    print("\nURLs carried by buttons are removed from the text")
+
+    url = "https://anilanka.netlify.app/anime/2"
+    text = f"අම්මෝ ඔව්, තියෙනවා! මෙන්න link එක {url} 🌸"
+    stripped = catalog.strip_links(text, [url])
+    check("url removed from text", url in stripped, False)
+    check("words kept", "තියෙනවා" in stripped, True)
+    check("no double spaces left", "  " in stripped, False)
+
+    search = catalog.search_url("Naruto")
+    text = f"නෑ නේ. මෙන්න search: {search}"
+    check("search url removed", search in catalog.strip_links(text, [search]), False)
+
+    # If the URL was the whole message, keep it rather than sending nothing.
+    check("url-only text is kept", catalog.strip_links(url, [url]), url)
+    check("no urls -> untouched", catalog.strip_links("හරි", []), "හරි")
+
+    dangling = catalog.strip_links(f"මෙන්න link එක: {url}", [url])
+    check("dangling colon removed", dangling.endswith(":"), False)
+    check("words before it kept", "මෙන්න link එක" in dangling, True)
+
+
+def test_keyboard() -> None:
+    print("\ninline keyboard construction")
+
+    kb = bot._keyboard([[("🎬 Watch", "https://anilanka.netlify.app/anime/2")]])
+    check("keyboard built", kb is not None, True)
+    button = kb.inline_keyboard[0][0]
+    check("button label", button.text, "🎬 Watch")
+    check("button is a url button", button.url, "https://anilanka.netlify.app/anime/2")
+    check("no buttons -> None", bot._keyboard([]), None)
+    check("None -> None", bot._keyboard(None), None)
+
+    kb = bot._keyboard([[
+        ("A", "https://a.invalid"), ("B", "https://b.invalid"),
+    ]])
+    check("two buttons share a row", len(kb.inline_keyboard[0]), 2)
+
+
+def test_loading_text() -> None:
+    print("\nplaceholder text")
+
+    check("placeholder asks for a moment", "පොඩ්ඩක් ඉන්න" in bot._LOADING_BASE, True)
+    check("placeholder promises a quick check", "බලන්නම්" in bot._LOADING_BASE, True)
+    check("spinner frames differ", len(set(bot._SPIN)) == 2, True)
+
+
 def main() -> None:
     test_tag_parsing()
     test_ranking()
@@ -300,6 +388,10 @@ def main() -> None:
     test_prompt_block()
     test_ensure_link()
     test_urls()
+    test_buttons()
+    test_strip_links()
+    test_keyboard()
+    test_loading_text()
     asyncio.run(test_search_ok_and_cache())
     asyncio.run(test_search_failure_is_not_empty())
     asyncio.run(test_lookup_outcomes())

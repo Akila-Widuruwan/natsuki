@@ -46,16 +46,23 @@ My List, Google sign-in, the request page, subtitles. Ask `site eke anime ekak
 request karanne kohomada` and she gives the exact link and steps.
 
 **Knows what is on the site.** Ask `Witch Hat Atelier site eke thiyenawada?`
-and she checks the real catalogue, then answers with the page link —
-`https://anilanka.netlify.app/anime/2` — and the episode count. If a title is
-not there she says so, and gives the search page plus the request page instead
-of inventing anything. The check calls the site's own `/api/search`, so it
-always reflects what members see right now, including titles added today.
+and she checks the real catalogue, then answers with the episode count and a
+tappable **🎬 Anime එක බලන්න** button that opens the page. If a title is not
+there she says so, with **🔍 search** and **📝 Request** buttons instead of
+inventing anything. The check calls the site's own `/api/search`, so it always
+reflects what members see right now, including titles added today.
+
+**Says "one sec" instead of going quiet.** A lookup plus a second generation
+takes a few seconds, so she immediately posts `පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා
+බලන්නම් ⏳`, flips the hourglass while she works, and then edits that same
+message into the answer. No leftover "checking" bubble, no second message.
 
 **Why it is a two-step lookup.** She cannot see the database, so instead of
 guessing she asks for a lookup (`[[site:Title]]`), the bot searches the site
 and hands her the real result, and she answers from that. Only questions about
-a specific title pay for the second call; everything else is unchanged.
+a specific title pay for the second call; everything else is unchanged. The
+links ride on the inline keyboard, so the model cannot drop or misspell them —
+the same URLs are stripped from her text so they are not shown twice.
 
 **Stays in Sinhala.** Gemini sometimes leaks a word of another language into a
 Sinhala reply (Hebrew `אה`, Vietnamese `bận`, stray Japanese kana). A scrubber
