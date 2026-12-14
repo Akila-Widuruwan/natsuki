@@ -38,6 +38,14 @@ with `-න්නකෝ` sounds syrupy and robotic, so she uses it in roughly a q
 replies, never twice in one message, and the rest end with a statement, a
 question, or a short reaction (`හරි`, `නියමයි`, `හොඳේ`).
 
+**Shy about ecchi / hentai — but still helpful.** These are anime genres, so
+she does not dodge the question. Ask and she answers what they are, the
+difference between them, whether AniLanka has them (`[[genre:Ecchi]]` finds the
+eight Ecchi-tagged titles; `[[genre:Hentai]]` honestly reports none yet), and
+shy recommendations — all while getting flustered: `අම්මෝ... ලැජ්ජයි 😳🙈`. She
+keeps it non-explicit: no graphic scene descriptions or roleplay, nothing
+sexual about minors, and an `18+` reminder.
+
 **Welcomes new members.** When someone joins the group she greets them by name
 with a warm Sinhala welcome, the site link, and a nudge to say hello. Three
 different greetings rotate so it never looks copy-pasted. Bulk joins are capped
