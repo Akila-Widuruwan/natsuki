@@ -194,7 +194,16 @@ STICKER_COOLDOWN = _float("STICKER_COOLDOWN", 60.0)
 GROUP_MODE = (os.getenv("GROUP_MODE") or "mention").strip().lower()
 
 # Words that wake the bot up in a group, case-insensitive.
-TRIGGER_WORDS = [w.lower() for w in _csv("TRIGGER_WORDS", "natsuki,නෙතුකි,නට්සුකි")]
+# Romanised spellings are included because members type "nethuki" far more
+# often than the Sinhala script. A repeated final letter is handled in bot.py,
+# so "nethukii"/"nethukiii" match without being listed.
+TRIGGER_WORDS = [
+    w.lower()
+    for w in _csv(
+        "TRIGGER_WORDS",
+        "natsuki,nethuki,nethukii,nethu,නෙතුකි,නට්සුකි",
+    )
+]
 
 # How many past messages (user + bot) to keep as context per chat.
 MAX_HISTORY_MESSAGES = _int("MAX_HISTORY_MESSAGES", 16)

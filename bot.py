@@ -80,16 +80,42 @@ _user_last: dict[int, float] = {}
 _chat_last: dict[int, float] = {}
 _sticker_last: dict[int, float] = {}
 
-_LATIN_TRIGGER = re.compile(
-    r"\b(" + "|".join(re.escape(w) for w in config.TRIGGER_WORDS if w.isascii()) + r")\b",
-    re.IGNORECASE,
-) if any(w.isascii() for w in config.TRIGGER_WORDS) else None
-
+# Trigger names, split by script.
+_ASCII_TRIGGERS = [w for w in config.TRIGGER_WORDS if w.isascii()]
 _SINHALA_TRIGGERS = [w for w in config.TRIGGER_WORDS if not w.isascii()]
 
+
+def _latin_pattern(word: str) -> str:
+    """
+    A romanised name, tolerating a stretched final letter.
+
+    "nethuki" -> nethuki, nethukii, nethukiii... which is how people actually
+    type it. The "+" needs at least one, so "nethuk" on its own never matches.
+    """
+    if len(word) > 1 and word[-1].isalpha():
+        return re.escape(word[:-1]) + re.escape(word[-1]) + "+"
+    return re.escape(word)
+
+
+# Lookarounds instead of \b: Sinhala letters count as word characters, so \b
+# would refuse to match "nethuki" typed straight after a Sinhala word.
+_LATIN_TRIGGER = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(_latin_pattern(w) for w in _ASCII_TRIGGERS)
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+) if _ASCII_TRIGGERS else None
+
+# The "Natsuki: ..." / "නෙතුකි: ..." prefix the model sometimes adds.
 _NAME_PREFIX = re.compile(
-    r"^\s*(?:natsuki|නෙතුකි|නට්සුකි)\s*[:：\-–]\s*", re.IGNORECASE
-)
+    r"^\s*(?:"
+    + "|".join(
+        [_latin_pattern(w) for w in _ASCII_TRIGGERS]
+        + [re.escape(w) for w in _SINHALA_TRIGGERS]
+    )
+    + r")\s*[:：\-–]\s*",
+    re.IGNORECASE,
+) if config.TRIGGER_WORDS else None
 
 # Gemini occasionally leaks a word from another language into an otherwise
 # Sinhala reply ("bận", "اولට"). These scripts are never legitimate here, so we
@@ -235,7 +261,8 @@ def _tidy(text: str) -> str:
     """Make model output safe to drop into a plain-text Telegram message."""
     # Strip markdown first, so "**Natsuki:** ..." can then lose its name prefix.
     text = text.replace("**", "").replace("__", "")
-    text = _NAME_PREFIX.sub("", text)
+    if _NAME_PREFIX:
+        text = _NAME_PREFIX.sub("", text)
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
 
     # Buddy-slang out, soft imperatives in.

@@ -153,6 +153,12 @@ The bot answers when someone:
 - **@mentions** it — `@Nethukii_bot මොකද කරන්නේ`
 - **replies** to one of its messages
 - **calls its name** — `නෙතුකි, anime recommendation එකක් දෙන්න`
+- **calls its name in Latin letters** — `nethuki`, `nethukii`, `nethu`
+
+Either script works. A stretched ending is fine too: `nethukiii` matches
+without being listed. The name has to stand on its own, so `nethuwa`
+("without") and `anethuki` do **not** wake her up — that is deliberate, since a
+false trigger costs a real API call.
 
 This is `GROUP_MODE=mention`, the default. Telegram's privacy mode is already
 on for this bot, which is exactly what mention mode needs.
@@ -426,7 +432,7 @@ needed, 8 scenarios, all should pass.
 | `STICKER_PACK` | `luckystarnicole` | pack name from `t.me/addstickers/<name>` |
 | `STICKER_COOLDOWN` | `60` | seconds between unprompted stickers per chat |
 | `GROUP_MODE` | `mention` | or `always` |
-| `TRIGGER_WORDS` | `natsuki,නෙතුකි,නට්සුකි` | names that wake it up |
+| `TRIGGER_WORDS` | `natsuki,nethuki,nethukii,nethu,නෙතුකි,නට්සුකි` | names that wake it up |
 | `MAX_HISTORY_MESSAGES` | `16` | context kept per chat |
 | `USER_COOLDOWN` | `6` | seconds between one person's requests |
 | `CHAT_COOLDOWN` | `1.5` | seconds between answers in a chat |
@@ -462,6 +468,7 @@ selftest.py   offline simulation of every failover path
 livetest.py   run the real pipeline without Telegram, see her replies
 test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
+test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -476,6 +483,7 @@ Test without touching Telegram:
 python selftest.py          :: 8 failover scenarios, no keys needed
 python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
+python test_trigger.py      :: name triggers, no keys needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing
