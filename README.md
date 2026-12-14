@@ -104,21 +104,28 @@ the anime pages. If nothing is tagged, she says so and points at 📝 Request
 instead of padding the list with loose matches. Genres are matched in English
 (`Action`, `Romance`, `Slice of Life`), whatever language the question is in.
 
-### When the model returns nothing
+### When the model returns nothing — or stops mid-sentence
 
-Gemini occasionally answers **HTTP 200 with no text** — usually the whole
-output budget went to internal "thinking" parts. Returning that `""` as a
-successful reply made her say `හ්ම්ම්... ඒකට මට හරියට උත්තරයක් හිතාගන්න බැරි
-උනා` even though the lookup had worked. Two layers now stop that:
+Gemini sometimes answers **HTTP 200 with no text**, or cuts the reply off
+mid-word (`finishReason: MAX_TOKENS`) because the model's internal "thinking"
+shares the output-token budget with the visible answer. Both used to leak into
+the group — as `හ්ම්ම්... ඒකට මට හරියට උත්තරයක් හිතාගන්න බැරි උනා`, or as a
+message ending on `...ලස්සන ක`. Three layers now stop that:
 
-- `gemini.py` treats an empty reply as a **failed attempt**, retries that model
-  once with thinking disabled, then moves to the next model. An empty string is
-  never handed back as an answer.
+- `gemini.py` treats an empty reply as a **failed attempt** and a truncated one
+  (`ReplyTruncated`) as unfinished: it retries that model once with **minimal
+  thinking** (which frees the token budget for the reply), then moves to the
+  next model. An empty string is never handed back as an answer.
 - A lookup already knows the facts, so `catalog.fallback_text()` holds a
   ready-made Sinhala answer for every lookup outcome (genre list, found, season
   missing, not on the site, site unreachable). If the second generation still
-  comes back empty, that text is sent with the same buttons — a found anime can
-  no longer collapse into "no idea".
+  comes back empty or cut off, that complete text is sent with the same
+  buttons — a found anime can no longer collapse into "no idea" or half a word.
+- If every model is cut off on a plain chat reply, `trim_partial()` drops the
+  half word and ends on `…` rather than sending a broken sentence.
+
+The output cap (`GEMINI_MAX_OUTPUT_TOKENS`) is 1024 so a normal reply plus
+minimal thinking fits comfortably.
 
 **Stays in Sinhala.** Gemini sometimes leaks a word of another language into a
 Sinhala reply (Hebrew `אה`, Vietnamese `bận`, stray Japanese kana). A scrubber
@@ -490,7 +497,7 @@ Keys are picked **least-used-first**, so all your keys drain evenly instead of
 burning the first one to death before touching the second.
 
 Run `python selftest.py` to watch all of this simulated offline — no keys
-needed, 10 scenarios, all should pass.
+needed, 15 scenarios, all should pass.
 
 ---
 
@@ -503,6 +510,7 @@ needed, 10 scenarios, all should pass.
 | `GEMINI_API_KEYS` | — | comma separated, add as many as you like |
 | `GEMINI_MODELS` | 3.5-lite → 3.1-lite → lite-latest → 3.5-flash | fallback order |
 | `GEMINI_THINKING` | `low` | `off` = fastest/cheapest, `default` = let Google decide |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `1024` | reply cap; thinking shares this budget, so do not go tiny |
 | `SITE_URL` | `https://anilanka.netlify.app` | the site she helps with |
 | `CHANNEL_URL` | `https://t.me/AniLankaMain` | update channel |
 | `COMMUNITY` | `AniLanka Community` | shown in `/start` and welcomes |
@@ -561,7 +569,7 @@ data/         created automatically - database and logs
 Test without touching Telegram:
 
 ```bat
-python selftest.py          :: 10 failover scenarios, no keys needed
+python selftest.py          :: 15 failover scenarios, no keys needed
 python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed

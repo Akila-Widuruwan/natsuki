@@ -43,7 +43,14 @@ import config
 import persona
 import stickers
 import webserver
-from gemini import AllKeysExhausted, ContentBlocked, GeminiClient, KeyPool
+from gemini import (
+    AllKeysExhausted,
+    ContentBlocked,
+    GeminiClient,
+    KeyPool,
+    ReplyTruncated,
+    trim_partial,
+)
 from memory import Memory
 
 # --------------------------------------------------------------------------
@@ -643,11 +650,17 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
     try:
         history = memory.history(chat.id)
         system = persona.system_prompt(chat.title)
-        text = await gemini.generate(
-            system=system,
-            history=history,
-            user_text=prompt[:4000],
-        )
+        try:
+            text = await gemini.generate(
+                system=system,
+                history=history,
+                user_text=prompt[:4000],
+            )
+        except ReplyTruncated as exc:
+            # Every model hit the token cap mid-sentence. A trimmed partial
+            # still beats an error bubble.
+            log.warning("reply cut off at token cap - sending trimmed partial")
+            text = trim_partial(exc.partial)
         text = _tidy(text)
 
         # [[site:Title]] means she is asking for a real catalogue lookup, and
@@ -687,11 +700,20 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
                     block = catalog.prompt_block(request.value, lookup)
                     buttons = catalog.buttons_for(lookup)
                     fallback = catalog.fallback_text("site", request.value, lookup)
-                text = await gemini.generate(
-                    system=system + block,
-                    history=history,
-                    user_text=prompt[:4000],
-                )
+                try:
+                    text = await gemini.generate(
+                        system=system + block,
+                        history=history,
+                        user_text=prompt[:4000],
+                    )
+                except ReplyTruncated:
+                    # A half-sentence is not acceptable here: the lookup already
+                    # knows the facts, so answer from them instead.
+                    log.warning(
+                        "reply cut off at token cap after %s lookup - using built-in answer",
+                        request.kind,
+                    )
+                    text = fallback
                 text = _tidy(text)
                 # She was told not to, but strip a repeated tag just in case.
                 text, _ = catalog.split_request(text)

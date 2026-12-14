@@ -16,6 +16,8 @@ every nasty thing free Gemini keys do in real life:
   8. model 404                              -> next model answers
   9. HTTP 200 with no text                  -> retried, never sent as an answer
  10. empty on every model                   -> graceful exhaustion
+ 11. reply cut off at token cap             -> retried with minimal thinking
+ 12. cut off on every model                 -> ReplyTruncated, trimmed cleanly
 """
 
 from __future__ import annotations
@@ -30,7 +32,9 @@ from gemini import (
     KeyPool,
     ModelUnavailable,
     QuotaExceeded,
+    ReplyTruncated,
     TransientFailure,
+    trim_partial,
 )
 
 KEYS = [f"AIzaFAKEKEY000000000000000000000{i:03d}" for i in range(1, 4)]
@@ -197,23 +201,24 @@ async def main() -> int:
     # An HTTP 200 with no text must never be handed back as an answer.
     pool = KeyPool(KEYS, daily_limit=100)
     client = GeminiClient(pool, ["m-one", "m-two"], thinking="low")
-    seen: list[bool] = []
+    seen: list[str | None] = []
 
     async def fake_empty(model: str, key, body: dict) -> str:
-        seen.append("thinkingConfig" in (body.get("generationConfig") or {}))
+        cfg = body.get("generationConfig") or {}
+        seen.append((cfg.get("thinkingConfig") or {}).get("thinkingLevel"))
         if len(seen) == 1:
             return "   "  # 200 OK, but the model wrote nothing
         return "answered after retry"
 
     client._call = fake_empty  # type: ignore[assignment]
-    print("\n9. empty reply -> retried (thinking off), never returned as an answer")
+    print("\n9. empty reply -> retried with minimal thinking, never returned as an answer")
     try:
         text = await client.generate(system="s", history=[], user_text="hi")
         results.append(
             check(
                 "outcome",
-                text == "answered after retry" and seen == [True, False],
-                f"got {text!r}, thinking flags {seen}",
+                text == "answered after retry" and seen == ["low", "minimal"],
+                f"got {text!r}, thinking levels {seen}",
             )
         )
     except AllKeysExhausted as exc:
@@ -238,6 +243,97 @@ async def main() -> int:
         results.append(check("outcome", True, "AllKeysExhausted (correct)"))
     finally:
         await client.aclose()
+
+    # A reply cut off at the token cap (finishReason MAX_TOKENS) is retried
+    # with minimal thinking instead of being sent mid-word.
+    pool = KeyPool(KEYS, daily_limit=100)
+    client = GeminiClient(pool, ["m-one", "m-two"], thinking="low")
+    seen_t: list[str | None] = []
+
+    async def fake_truncated(model: str, key, body: dict) -> str:
+        cfg = body.get("generationConfig") or {}
+        seen_t.append((cfg.get("thinkingConfig") or {}).get("thinkingLevel"))
+        if len(seen_t) == 1:
+            raise ReplyTruncated("site එකේ Romance anime නම් කිහිපයක්ම තියෙනවා හොඳේ. වගේ ලස්සන ක")
+        return "site එකේ Romance anime නම් කිහිපයක්ම තියෙනවා හොඳේ 🌸"
+
+    client._call = fake_truncated  # type: ignore[assignment]
+    print("\n11. reply cut off at token cap -> retried with minimal thinking")
+    try:
+        text = await client.generate(system="s", history=[], user_text="hi")
+        results.append(
+            check(
+                "outcome",
+                text.endswith("හොඳේ 🌸") and seen_t == ["low", "minimal"],
+                f"got {text!r}, thinking levels {seen_t}",
+            )
+        )
+    except AllKeysExhausted as exc:
+        results.append(check("outcome", False, f"exhausted: {exc}"))
+    finally:
+        await client.aclose()
+
+    # Cut off on every model -> ReplyTruncated carries the partial, and the
+    # trim helper never leaves a half word hanging.
+    pool = KeyPool(KEYS, daily_limit=100)
+    client = GeminiClient(pool, ["m-one", "m-two"], thinking="off")
+
+    async def fake_always_cut(model: str, key, body: dict) -> str:
+        raise ReplyTruncated('site එකේ "Your Name" වගේ ලස්සන ක')
+
+    client._call = fake_always_cut  # type: ignore[assignment]
+    print("\n12. cut off on every model -> ReplyTruncated, trimmed cleanly")
+    try:
+        text = await client.generate(system="s", history=[], user_text="hi")
+        results.append(check("outcome", False, f"returned {text!r}"))
+    except ReplyTruncated as exc:
+        trimmed = trim_partial(exc.partial)
+        results.append(
+            check(
+                "outcome",
+                trimmed.endswith("…") and not trimmed.endswith("ක…"),
+                f"trimmed {trimmed!r}",
+            )
+        )
+    finally:
+        await client.aclose()
+
+    # _extract_text: finishReason handling on a raw API payload.
+    print("\n13. _extract_text: MAX_TOKENS is truncation, thought parts are dropped")
+    cut_payload = {
+        "candidates": [{
+            "finishReason": "MAX_TOKENS",
+            "content": {"parts": [{"text": "ලස්සන ක"}]},
+        }]
+    }
+    thought_only = {
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {"parts": [{"text": "hmm", "thought": True}]},
+        }]
+    }
+    ok_payload = {
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {"parts": [
+                {"text": "planning...", "thought": True},
+                {"text": "ඔව්, තියෙනවා 🌸"},
+            ]},
+        }]
+    }
+    from gemini import _extract_text
+
+    got_cut = False
+    try:
+        _extract_text(cut_payload)
+    except ReplyTruncated as exc:
+        got_cut = exc.partial == "ලස්සන ක"
+    results.append(check("MAX_TOKENS -> ReplyTruncated", got_cut))
+    results.append(check("thought-only -> empty string", _extract_text(thought_only) == ""))
+    results.append(
+        check("normal reply -> thought parts dropped",
+              _extract_text(ok_payload) == "ඔව්, තියෙනවා 🌸")
+    )
 
     print("\n" + "=" * 62)
     passed = sum(1 for r in results if r)

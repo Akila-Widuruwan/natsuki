@@ -76,7 +76,7 @@ MODELS = _csv(
 THINKING = (os.getenv("GEMINI_THINKING") or "low").strip().lower()
 
 TEMPERATURE = _float("GEMINI_TEMPERATURE", 0.95)
-MAX_OUTPUT_TOKENS = _int("GEMINI_MAX_OUTPUT_TOKENS", 700)
+MAX_OUTPUT_TOKENS = _int("GEMINI_MAX_OUTPUT_TOKENS", 1024)
 REQUEST_TIMEOUT = _float("GEMINI_TIMEOUT", 60.0)
 
 # Stay a little under Google's real 500/day free limit so we degrade gracefully
@@ -167,7 +167,7 @@ BOT_NAME_SI = (os.getenv("BOT_NAME_SI") or "නෙතුකි").strip()
 # Bumped when behaviour changes, so /ping can tell you which copy is running.
 # Useful when the same bot lives on a PC and a host and you are not sure which
 # one answered.
-BOT_VERSION = "1.7"
+BOT_VERSION = "1.8"
 
 # Greet people who join a group.
 WELCOME_ENABLED = (os.getenv("WELCOME_ENABLED") or "true").strip().lower() not in {

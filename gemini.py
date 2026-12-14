@@ -22,6 +22,7 @@ as long as *any* (model, key) pair in the chain works.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import re
 import time
@@ -31,6 +32,8 @@ from datetime import datetime, timezone
 import httpx
 
 import config
+
+log = logging.getLogger("natsuki")
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -63,6 +66,35 @@ class TransientFailure(GeminiError):
 
 class ContentBlocked(GeminiError):
     pass
+
+
+class ReplyTruncated(GeminiError):
+    """
+    The reply stopped mid-sentence because it hit the output-token cap
+    (finishReason MAX_TOKENS). Usually the model's "thinking" budget ate most
+    of the tokens and the visible text was cut off - the bot must not send
+    half a word to the group.
+    """
+
+    def __init__(self, partial: str):
+        super().__init__("reply truncated at the output token limit")
+        self.partial = partial
+
+
+def trim_partial(text: str) -> str:
+    """
+    Last-resort tidy for a reply that was cut off mid-sentence: drop the half
+    word and end on an ellipsis so it does not look like the bot crashed.
+    """
+    text = (text or "").rstrip()
+    if not text:
+        return ""
+    if text[-1] not in ".!?…🌸😅😊":
+        cut = max(text.rfind(" "), text.rfind(","), text.rfind("."))
+        if cut > len(text) // 2:
+            text = text[:cut].rstrip(" ,")
+        text = text + "…"
+    return text
 
 
 class AllKeysExhausted(GeminiError):
@@ -267,8 +299,13 @@ def _extract_text(payload: dict) -> str:
         p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
     ).strip()
 
+    reason = str(cand.get("finishReason") or "")
+    if reason == "MAX_TOKENS":
+        # Cut off at the output cap. Returning the half sentence as if it were
+        # a finished reply is how a message ends mid-word in the group.
+        raise ReplyTruncated(text)
+
     if not text:
-        reason = str(cand.get("finishReason") or "")
         if reason in {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION", "SPII"}:
             raise ContentBlocked(reason)
     return text
@@ -293,7 +330,11 @@ class GeminiClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.thinking = thinking
-        self._thinking_ok: dict[str, bool] = {}
+        # Per-model thinking mode: "normal" (as configured), "minimal" (after a
+        # reply was cut off or came back empty - frees the token budget for the
+        # visible text), "off" (omit thinkingConfig: probes, or a model that
+        # rejected the field).
+        self._thinking_mode: dict[str, str] = {}
         self._http = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=15.0),
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
@@ -304,23 +345,22 @@ class GeminiClient:
         await self._http.aclose()
 
     # -- request body -------------------------------------------------------
-    def _gen_config(self, model: str, *, with_thinking: bool) -> dict:
+    def _gen_config(self, model: str, *, thinking_mode: str) -> dict:
         cfg: dict = {
             "temperature": self.temperature,
             "topP": 0.95,
             "topK": 40,
             "maxOutputTokens": self.max_tokens,
         }
-        if not with_thinking or self.thinking == "default":
+        # "off" leaves the field out entirely; "minimal" explicitly asks for the
+        # smallest thinking budget so the visible reply gets the token budget.
+        if thinking_mode == "off" or self.thinking == "default":
             return cfg
+        small = thinking_mode == "minimal" or self.thinking == "off"
         if model.startswith("gemini-2.5"):
-            cfg["thinkingConfig"] = {
-                "thinkingBudget": 0 if self.thinking == "off" else 512
-            }
+            cfg["thinkingConfig"] = {"thinkingBudget": 0 if small else 512}
         else:
-            cfg["thinkingConfig"] = {
-                "thinkingLevel": "minimal" if self.thinking == "off" else "low"
-            }
+            cfg["thinkingConfig"] = {"thinkingLevel": "minimal" if small else "low"}
         return cfg
 
     def _body(
@@ -330,7 +370,7 @@ class GeminiClient:
         user_text: str,
         *,
         model: str,
-        with_thinking: bool,
+        thinking_mode: str,
     ) -> dict:
         contents: list[dict] = []
         for turn in history:
@@ -343,7 +383,7 @@ class GeminiClient:
         return {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": contents,
-            "generationConfig": self._gen_config(model, with_thinking=with_thinking),
+            "generationConfig": self._gen_config(model, thinking_mode=thinking_mode),
             # BLOCK_ONLY_HIGH keeps anime banter from tripping the default
             # filters while still refusing genuinely harmful output.
             "safetySettings": [
@@ -388,10 +428,15 @@ class GeminiClient:
     ) -> str:
         """
         Try every (model, key) pair until one works.
-        Raises AllKeysExhausted when nothing is left.
+
+        An empty reply or a reply cut off at the token cap is a failed attempt,
+        never an answer. Raises ReplyTruncated when every model was cut off (the
+        caller may still use the partial text or its own fallback), and
+        AllKeysExhausted when nothing is left.
         """
         last_error: Exception | None = None
         model_errors = 0
+        partial: str | None = None
 
         for model in self.models:
             tried: set[int] = set()
@@ -402,9 +447,9 @@ class GeminiClient:
                     break
                 tried.add(key.index)
 
-                with_thinking = self._thinking_ok.get(model, True)
+                mode = self._thinking_mode.get(model, "normal")
                 body = self._body(
-                    system, history, user_text, model=model, with_thinking=with_thinking
+                    system, history, user_text, model=model, thinking_mode=mode
                 )
 
                 try:
@@ -429,12 +474,31 @@ class GeminiClient:
                 except ContentBlocked:
                     # A safety block is a real answer, not a key failure.
                     raise
+                except ReplyTruncated as exc:
+                    # Cut off mid-sentence at the output cap. On these models
+                    # the "thinking" budget shares the cap and eats most of it,
+                    # so retry the same key once with minimal thinking - that
+                    # frees the tokens for the visible reply.
+                    last_error = exc
+                    if exc.partial and len(exc.partial) > len(partial or ""):
+                        partial = exc.partial
+                    if mode == "normal" and self.thinking != "default":
+                        log.warning(
+                            "reply cut off at token cap on %s (%d chars) - retrying with minimal thinking",
+                            model, len(exc.partial),
+                        )
+                        self._thinking_mode[model] = "minimal"
+                        tried.discard(key.index)
+                        continue
+                    # Already minimal: try the next model for a complete reply.
+                    model_errors += 1
+                    break
                 except GeminiError as exc:
                     # Possibly an unsupported generationConfig field. Strip the
                     # thinking block once and retry on the *same* key, so put it
                     # back in the candidate set before continuing.
-                    if with_thinking and self.thinking != "default" and "thinking" in str(exc).lower():
-                        self._thinking_ok[model] = False
+                    if mode != "off" and "thinking" in str(exc).lower():
+                        self._thinking_mode[model] = "off"
                         tried.discard(key.index)
                         last_error = exc
                         continue
@@ -448,12 +512,15 @@ class GeminiClient:
                     # Treat it as a failed attempt, never as an answer: handing
                     # "" back makes the bot say "I couldn't think of a reply".
                     last_error = TransientFailure("empty reply from model")
-                    if with_thinking:
-                        # Retry this model once with thinking off, same key.
-                        self._thinking_ok[model] = False
+                    if mode == "normal" and self.thinking != "default":
+                        # Retry this model once with minimal thinking, same key.
+                        log.warning(
+                            "empty reply from %s - retrying with minimal thinking", model
+                        )
+                        self._thinking_mode[model] = "minimal"
                         tried.discard(key.index)
                         continue
-                    # Thinking is already off - not this key's fault, move on.
+                    # Thinking is already minimal - not this key's fault, move on.
                     model_errors += 1
                     break
 
@@ -461,6 +528,8 @@ class GeminiClient:
                 self.last_model_used = model
                 return text
 
+        if partial:
+            raise ReplyTruncated(partial)
         if model_errors == len(self.models):
             raise AllKeysExhausted(
                 f"no model available: {last_error}"
@@ -480,7 +549,7 @@ class GeminiClient:
                     [],
                     "ping",
                     model=model,
-                    with_thinking=False,
+                    thinking_mode="off",
                 )
                 try:
                     text = await self._call(model, key, body)
