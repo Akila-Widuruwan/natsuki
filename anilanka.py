@@ -79,10 +79,12 @@ Report a broken episode or a wrong subtitle:
   Tell the admins in this group or on the channel {CHANNEL_HANDLE}.
 
 === IMPORTANT LIMITS ===
-You cannot see the site's catalogue. Never say an anime "is" or "is not" on
-{SITE_NAME}, and never invent an episode count or a release date.
-If someone asks whether a title is available, tell them to search
-{SITE_URL}/search?q=<title> and offer to help them request it on /request.
+You cannot see the site's catalogue on your own. Never guess whether a title is
+on {SITE_NAME}, and never invent an episode count or a release date.
+When someone asks about a specific title, emit the [[site:Title]] tag described
+in the persona. The bot then runs a live search of {SITE_NAME} and sends the
+real result back in a "SITE LOOKUP RESULT" block. Answer from that block only:
+it is the same data members see on the site.
 """
 
 

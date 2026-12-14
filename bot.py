@@ -33,6 +33,7 @@ from telegram.ext import (
 )
 
 import anilanka as site_info
+import catalog
 import config
 import persona
 import stickers
@@ -490,15 +491,43 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
 
     try:
         history = memory.history(chat.id)
+        system = persona.system_prompt(chat.title)
         text = await gemini.generate(
-            system=persona.system_prompt(chat.title),
+            system=system,
             history=history,
             user_text=prompt[:4000],
         )
         text = _tidy(text)
 
+        # [[site:Title]] means she is asking for a real catalogue lookup.
+        # She cannot see the site, so we search it and let her answer again
+        # with the live result in front of her. Only questions about specific
+        # titles pay for this second call.
+        text, site_query = catalog.split_tag(text)
+        lookup = None
+        if site_query:
+            lookup = await catalog.lookup(site_query)
+            log.info(
+                "site lookup q=%r ok=%s hit=%s",
+                site_query,
+                lookup["ok"],
+                (lookup["hit"] or {}).get("title"),
+            )
+            text = await gemini.generate(
+                system=system + catalog.prompt_block(site_query, lookup),
+                history=history,
+                user_text=prompt[:4000],
+            )
+            text = _tidy(text)
+            # She was told not to, but strip a repeated tag just in case.
+            text, _ = catalog.split_tag(text)
+
         # Pull the [[sticker:😅]] tag out before anything is shown.
         text, sticker_emoji = stickers.split_tag(text)
+
+        # The link is the point of a site lookup, so never trust the model to
+        # have kept it - if it dropped the URL, put it back.
+        text = catalog.ensure_link(text, (lookup or {}).get("hit"))
 
         if not text and not sticker_emoji:
             await _send(msg, persona.MSG_EMPTY)

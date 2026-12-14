@@ -45,10 +45,17 @@ at three greetings so an alt-account spam wave cannot flood the chat.
 My List, Google sign-in, the request page, subtitles. Ask `site eke anime ekak
 request karanne kohomada` and she gives the exact link and steps.
 
-**Knows her limits.** She has no database access, so she will never claim a
-specific anime is or isn't on the site. Ask about a title and she sends you a
-search link plus the request page instead of guessing. That is deliberate — a
-confidently wrong answer is worse than an honest one.
+**Knows what is on the site.** Ask `Witch Hat Atelier site eke thiyenawada?`
+and she checks the real catalogue, then answers with the page link —
+`https://anilanka.netlify.app/anime/2` — and the episode count. If a title is
+not there she says so, and gives the search page plus the request page instead
+of inventing anything. The check calls the site's own `/api/search`, so it
+always reflects what members see right now, including titles added today.
+
+**Why it is a two-step lookup.** She cannot see the database, so instead of
+guessing she asks for a lookup (`[[site:Title]]`), the bot searches the site
+and hands her the real result, and she answers from that. Only questions about
+a specific title pay for the second call; everything else is unchanged.
 
 **Stays in Sinhala.** Gemini sometimes leaks a word of another language into a
 Sinhala reply (Hebrew `אה`, Vietnamese `bận`, stray Japanese kana). A scrubber
@@ -469,6 +476,7 @@ bot.py        main app - handlers, triggers, rate limits, new-member welcomes
 gemini.py     API client, key rotation, model fallback, error classification
 persona.py    Natsuki's character + Sinhala language rules
 anilanka.py   site knowledge, branding, welcome message templates
+catalog.py    live lookup of the site catalogue (is this anime on AniLanka?)
 stickers.py   sticker pack loading, emoji->sticker lookup, tag parsing
 memory.py     SQLite conversation history
 config.py     .env loading and validation
@@ -478,6 +486,7 @@ livetest.py   run the real pipeline without Telegram, see her replies
 test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
+test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -493,6 +502,7 @@ python selftest.py          :: 8 failover scenarios, no keys needed
 python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
+python test_catalog.py      :: site lookup logic, no keys or network needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing
