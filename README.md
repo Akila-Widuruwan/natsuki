@@ -116,6 +116,60 @@ the anime pages. If nothing is tagged, she says so and points at 📝 Request
 instead of padding the list with loose matches. Genres are matched in English
 (`Action`, `Romance`, `Slice of Life`), whatever language the question is in.
 
+### Subtitles on request
+
+Ask for an episode's subtitle and she sends the **actual file** as a Telegram
+document — the same `.vtt` the site player loads.
+
+> **you:** Jujutsu Kaisen season 3 episode 1 english subtitle denna
+> **නෙතුකි:** *[📄 Jujutsu Kaisen Season 03 - S03E01 - English.vtt]*
+> Jujutsu Kaisen Season 3 episode 1 English subtitle file එක නම් attach කරලා
+> තියෙනවා හොඳේ. Sinhala sub එකත් ඕන නම් ඉල්ලන්න පුළුවන් 🌸
+> **🎬 Anime එක බලන්න**
+
+How it works:
+
+- The persona makes the model emit `[[sub:Title | S1 | E3 | Sinhala]]`. The
+  title may be written without a season (`[[sub:Death Note | - | E1 | Sinhala]]`)
+  and the language may be `-` for "whichever is there". A bare
+  `Solo Leveling | 3` or `Solo Leveling S01E03 Sinhala` also parses.
+- `subtitles.py` finds the anime through the same `/api/search` lookup, reads
+  the episode row from the site's public Supabase REST API
+  (`episodes?anime_id=eq.<id>` → `episode_number`, `subtitles[]`), picks the
+  requested language (or the default track), and downloads the file from the
+  public `subtitles` storage bucket.
+- The file is sent as a document named `Anime - S01E03 - Sinhala.vtt` (or
+  `Anime - E1 - Sinhala.vtt` for a movie), with her Sinhala line as the caption
+  and the anime page as a button. If another language exists for that episode,
+  she mentions it so the user can ask for it next.
+- The site is not consistent about season names: "Solo Leveling Season 1" finds
+  nothing because the title is `Solo Leveling S01`. The lookup checks the
+  related matches for a title whose season marker (`S01`, `Season 02`, …) fits
+  the requested season, so both spellings work.
+- Failures stay distinct: *no episode given* (she asks which one), *episode not
+  on the site* (lists the episodes that exist), *no subtitles yet for this
+  episode*, *the file exists but could not be downloaded* (never claimed as
+  "no subtitles"), *site unreachable*.
+
+**Config:** two settings, both public and read-only:
+
+```ini
+SUPABASE_URL=https://<project>.supabase.co
+SUPABASE_ANON_KEY=<the site's public anon key>
+```
+
+The anon key is the one already shipped in the site's browser bundle; episodes
+and the subtitle bucket are publicly readable through RLS. Never put the
+`service_role` key here — the bot only ever reads. Leave both empty to turn the
+feature off (she then says she cannot check subtitles).
+
+> **Known site data issue:** 20 older tracks point at
+> `akila-widuruwan.github.io/GamehubLK/...`, which now returns 404 (Solo
+> Leveling S01 eps 1–12, Witch Hat Atelier ep 11, and ep 1 of a few others).
+> The bot reports those as "file could not be downloaded" — re-uploading the
+> subtitle from the admin panel fixes them, no bot change needed. The other 90
+> tracks on Supabase storage download fine.
+
 ### When the model returns nothing — or stops mid-sentence
 
 Gemini sometimes answers **HTTP 200 with no text**, or cuts the reply off
@@ -524,6 +578,8 @@ needed, 15 scenarios, all should pass.
 | `GEMINI_THINKING` | `low` | `off` = fastest/cheapest, `default` = let Google decide |
 | `GEMINI_MAX_OUTPUT_TOKENS` | `1024` | reply cap; thinking shares this budget, so do not go tiny |
 | `SITE_URL` | `https://anilanka.netlify.app` | the site she helps with |
+| `SUPABASE_URL` | — | the site's Supabase project URL, for subtitle lookups |
+| `SUPABASE_ANON_KEY` | — | public anon key (read-only); **never** the service_role key |
 | `CHANNEL_URL` | `https://t.me/AniLankaMain` | update channel |
 | `COMMUNITY` | `AniLanka Community` | shown in `/start` and welcomes |
 | `WELCOME_ENABLED` | `true` | greet new group members |
@@ -560,6 +616,7 @@ gemini.py     API client, key rotation, model fallback, error classification
 persona.py    Natsuki's character + Sinhala language rules
 anilanka.py   site knowledge, branding, welcome message templates
 catalog.py    live lookup of the site catalogue (is this anime on AniLanka?)
+subtitles.py  subtitle delivery: finds an episode's track and sends the file
 stickers.py   sticker pack loading, emoji->sticker lookup, tag parsing
 memory.py     SQLite conversation history
 config.py     .env loading and validation
@@ -570,6 +627,7 @@ test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
+test_subtitles.py subtitle request parsing, track picking, download + send tests
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -586,6 +644,7 @@ python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
 python test_catalog.py      :: site lookup logic, no keys or network needed
+python test_subtitles.py    :: subtitle lookups + downloads, no keys or network needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing
