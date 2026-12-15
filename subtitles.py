@@ -176,6 +176,124 @@ def parse_request(value: str) -> SubRequest:
 
 
 # --------------------------------------------------------------------------
+# Spotting a subtitle request in a raw message (before any AI call)
+# --------------------------------------------------------------------------
+# The chat model sometimes forgets the [[sub:...]] tag and answers a subtitle
+# request as a site question ("the site plays videos with subtitles, no
+# separate files"). Any message that mentions subtitles is therefore routed
+# straight to the index, without waiting for the tag.
+
+# Latin keywords: ASCII, so \b is safe here ("Subaru" does not match "sub").
+_HINT_LATIN = re.compile(r"\b(?:subtitles?|subs?|srt|vtt)\b", re.IGNORECASE)
+# Sinhala combining marks make \b unusable, so plain substring search.
+_HINT_SINHALA = ("උපසිරැසි", "උපසිරසි", "සබ්ටයිටල්", "සබ්ස්", "සබ්")
+
+
+def looks_like_request(text: str) -> bool:
+    """True when the message is asking for subtitle file(s)."""
+    if not text:
+        return False
+    if _HINT_LATIN.search(text):
+        return True
+    return any(word in text for word in _HINT_SINHALA)
+
+
+# Words that surround a subtitle request but are never part of a title.
+_TITLE_STOP = {
+    "subtitle", "subtitles", "sub", "subs", "srt", "vtt", "file", "files",
+    "please", "pls", "plz", "can", "could", "would", "you", "u", "find",
+    "give", "send", "share", "me", "for", "the", "a", "an", "of", "and",
+    "i", "want", "need", "wanna", "have", "has", "do", "does", "is", "are",
+    "there", "any", "this", "that", "it", "its", "my", "your", "we", "us",
+    "anime", "show", "series", "movie", "film", "episode", "episodes", "ep",
+    "eps", "season", "seasons", "english", "sinhala", "sinhalese",
+    "ekak", "denna", "dennako", "one", "ona", "oni", "thiyenawada",
+    "thiyenawda", "thiyenada", "thiyanawada", "thiyena", "mata", "man",
+    "api", "ane", "ko", "karala", "hoyaganna", "hoyala", "balanna",
+    "puluwanda", "puluwan", "da", "nadda", "wage", "with", "from", "get",
+    "download", "link", "tika", "tikak", "podak", "poddak", "danna",
+    "ewanna", "karanna", "completed", "complete", "full", "all", "batch",
+    "zip", "available", "also", "too", "or", "not", "no", "where", "how",
+    "what", "which", "mokada", "kohenda",
+}
+_TITLE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9'&:;\-\.]*")
+_NUM_ONLY = re.compile(r"^\d+$")
+_MARKER_WORD = re.compile(r"^(?:s\d+e\d+|s\d+|e\d+|season\d*|ep\d*)$", re.IGNORECASE)
+
+
+def extract_title(prompt: str) -> str:
+    """
+    Best-effort English title from a raw subtitle request, no AI involved.
+
+    Anime titles are written in Latin script even inside Sinhala messages, so
+    the Latin words that are not request filler / season-episode markers are
+    the title: "මට Solo Leveling episode 3 subtitle ඕන" -> "Solo Leveling".
+    Returns "" when nothing usable is left (e.g. the title was in Sinhala).
+    """
+    kept: list[str] = []
+    for raw in _TITLE_TOKEN.findall(prompt or ""):
+        token = raw.strip(".,!?:;-")
+        if not token:
+            continue
+        low = token.casefold()
+        if low in _TITLE_STOP or _NUM_ONLY.match(token) or _MARKER_WORD.match(token):
+            continue
+        kept.append(token)
+    return " ".join(kept)
+
+
+def build_value(title: str, prompt: str) -> str:
+    """'Title | S2 | E5 | English' from a title and the raw request text."""
+    season, episode = parse_markers(prompt)
+    lang: str | None = None
+    m = _LANG_WORD.search(prompt or "")
+    if m:
+        lang = _LANG_ALIASES.get(m.group(1).casefold())
+    if lang is None:
+        if "සිංහල" in (prompt or ""):
+            lang = "si"
+        elif "ඉංග්‍රීසි" in (prompt or "") or "ඉංග්රීසි" in (prompt or ""):
+            lang = "en"
+    parts = [
+        " ".join((title or "").split()),
+        f"S{season}" if season is not None else "-",
+        f"E{episode}" if episode is not None else "-",
+        _LANG_LABEL.get(lang, "-"),
+    ]
+    return " | ".join(parts)
+
+
+# Dedicated prompt for turning a subtitle request into the [[sub:...]] tag.
+# Short on purpose (no persona, no site facts): cheap input, one-line output.
+CLASSIFY_PROMPT = """\
+You extract subtitle search details from one Telegram message.
+
+The message asks for anime subtitle file(s) (subs / උපසිරැසි). Do NOT answer it.
+Reply with ONE line only, exactly this format:
+
+[[sub:Title | S<season> | E<episode> | <language>]]
+
+Rules:
+- Title: the anime title in English (romaji), nothing else. If the title is
+  written in Sinhala, give its English name.
+- Season: "S1" .. "S12" if a season is named, else "-".
+- Episode: "E1" .. "E1999" if an episode number is named, else "-".
+- Language: "Sinhala" or "English" if named, else "-".
+- No other text, no explanation, no quotes.
+
+Examples:
+message: Solo Leveling episode 3 subtitle ekak denna
+[[sub:Solo Leveling | - | E3 | -]]
+
+message: මට Demon Slayer එකේ උපසිරැසි ඕන
+[[sub:Demon Slayer | - | - | -]]
+
+message: jujutsu kaisen s2 ep5 english subs thiyenawada
+[[sub:Jujutsu Kaisen | S2 | E5 | English]]
+"""
+
+
+# --------------------------------------------------------------------------
 # Normalising text + reading season/episode markers
 # --------------------------------------------------------------------------
 def _norm(text: str) -> str:
@@ -526,7 +644,7 @@ def resolve(value: str) -> dict:
         out["reason"] = "empty_index"
         return out
     if not req.title:
-        out["reason"] = "not_found"
+        out["reason"] = "no_title"
         return out
 
     if req.episode is None:
@@ -588,6 +706,12 @@ def prompt_block(result: dict) -> str:
             "If they want all episodes / a batch, say they can ask for the full pack. "
             "Do not guess an episode."
         )
+    elif reason == "no_title":
+        lines.append("No anime title was given in the request.")
+        lines.append(
+            "Ask the user which anime they want the subtitle for (the English title). "
+            "Do not guess an anime."
+        )
     elif reason == "not_found":
         lines.append(
             f'NOT FOUND in the subtitle channel: no post matches "{req.title}" '
@@ -636,6 +760,8 @@ def fallback_caption(result: dict) -> str:
             "මොන episode එකේ subtitle එකද ඕන? episode number එක කියන්න හොඳේ 🌸 "
             "(ඔක්කොම එකම pack එකක් ඕන නම් ඒකත් කියන්න)"
         )
+    if reason == "no_title":
+        return "මොන anime එකේ subtitle එකද ඕන? anime එකේ නම කියන්න හොඳේ 🌸"
     if reason == "not_found":
         if req.episode is not None:
             return (

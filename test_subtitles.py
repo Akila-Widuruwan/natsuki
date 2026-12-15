@@ -134,6 +134,76 @@ def test_parse_request() -> None:
     check("empty value", r.title, "")
 
 
+def test_looks_like_request() -> None:
+    print("\nsubtitle intent hint")
+    for text in (
+        "Solo Leveling episode 3 subtitle ekak denna",
+        "Jujutsu Kaisen season 2 episode 5 english subtitles thiyenawada",
+        "mata Demon Slayer subs one",
+        "Solo Leveling S01E03 srt",
+        "මට Demon Slayer subtitle ඕන",
+        "මට Solo Leveling එකේ උපසිරැසි ඕන",
+        "Demon Slayer එකේ උපසිරැසි තියෙනවද",
+        "subtitle ekak denna",
+    ):
+        check(f"hint yes: {text[:24]}", subtitles.looks_like_request(text), True)
+    for text in (
+        "Solo Leveling site eke thiyenawada",
+        "Subaru ගැන කියන්න",
+        "subscribe karanna one",
+        "Demon Slayer episode 3 ගැන කියන්න",
+        "action anime mokada site eke thiyenne",
+        "",
+    ):
+        check(f"hint no: {text[:24]}", subtitles.looks_like_request(text), False)
+
+
+def test_extract_title_and_value() -> None:
+    print("\ntitle extraction + value building (no AI)")
+    cases = {
+        "Solo Leveling episode 3 subtitle ekak denna": "Solo Leveling",
+        "Jujutsu Kaisen season 2 episode 5 english subtitles thiyenawada": "Jujutsu Kaisen",
+        "මට Demon Slayer subtitle ඕන": "Demon Slayer",
+        "Demon Slayer S01E03 Sinhala subs": "Demon Slayer",
+        "Re:Zero kara Hajimeru Isekai Seikatsu episode 3 subs": "Re:Zero kara Hajimeru Isekai Seikatsu",
+        "please send me the Frieren subs": "Frieren",
+        "86 Eighty-Six subs": "Eighty-Six",
+        "මට ඒ anime එකේ උපසිරැසි ඕන": "",
+    }
+    for prompt, want in cases.items():
+        check(f"title: {prompt[:26]}", subtitles.extract_title(prompt), want)
+
+    check(
+        "value: ep only",
+        subtitles.build_value("Solo Leveling", "Solo Leveling episode 3 subtitle ekak denna"),
+        "Solo Leveling | - | E3 | -",
+    )
+    check(
+        "value: season+ep+lang",
+        subtitles.build_value(
+            "Jujutsu Kaisen", "Jujutsu Kaisen season 2 episode 5 english subtitles"
+        ),
+        "Jujutsu Kaisen | S2 | E5 | English",
+    )
+    check(
+        "value: sinhala script lang",
+        subtitles.build_value("Demon Slayer", "Demon Slayer එකේ සිංහල උපසිරැසි ඕන"),
+        "Demon Slayer | - | - | Sinhala",
+    )
+    check(
+        "value round-trips through parse_request",
+        subtitles.parse_request(
+            subtitles.build_value("Solo Leveling", "Solo Leveling season 2 ep 5 sinhala subs")
+        ),
+        subtitles.SubRequest("Solo Leveling", 2, 5, "si"),
+    )
+    check(
+        "classify prompt asks for the tag",
+        "[[sub:Title | S<season> | E<episode> | <language>]]" in subtitles.CLASSIFY_PROMPT,
+        True,
+    )
+
+
 def test_parse_markers() -> None:
     print("\nparse_markers")
     cases = [
@@ -296,7 +366,10 @@ def test_resolve_edges() -> None:
         check("partial title match rejected", r["reason"], "not_found")
 
         r = subtitles.resolve("")
-        check("empty title -> not_found", r["reason"], "not_found")
+        check("empty title -> no_title", r["reason"], "no_title")
+        check("no_title prompt asks which anime",
+              "which anime" in subtitles.prompt_block(r), True)
+        check("no_title fallback asks", "anime" in subtitles.fallback_caption(r), True)
 
     with TempIndex(), Patch(SUBTITLE_CHAT_ID=0):
         r = subtitles.resolve("Solo Leveling | S1 | E1")
@@ -575,11 +648,142 @@ def test_answer_multiple_files() -> None:
         check("sent the episode 2 file", msg.documents[0]["document"], "FILE402")
 
 
+def _run_answer(prompt: str, fake_generate, user_id: int = 781):
+    """Run _answer with a fake gemini.generate and return (msg, calls)."""
+    calls: list[str] = []
+
+    async def wrapped(**kwargs):
+        system = kwargs.get("system", "")
+        if system == subtitles.CLASSIFY_PROMPT:
+            calls.append("classify")
+        elif "SUBTITLE LOOKUP RESULT (live, just now)" in system:
+            calls.append("caption")
+        elif "SITE LOOKUP RESULT (live, just now)" in system:
+            calls.append("site-caption")
+        else:
+            calls.append("chat")
+        return fake_generate(kwargs.get("user_text", ""), system, calls)
+
+    orig_generate = bot.gemini.generate
+    orig_available = bot.pool.available
+    bot.gemini.generate = wrapped
+    bot.pool.available = lambda: ["fake-key"]
+    try:
+        bot._user_last.clear()
+        bot._chat_last.clear()
+        chat = FakeChat(MAIN_GROUP, "supergroup")
+        msg = FakeMessage(chat)
+        asyncio.run(bot._answer(FakeUpdate(msg, chat, FakeUser(user_id)), FakeContext(), prompt))
+    finally:
+        bot.gemini.generate = orig_generate
+        bot.pool.available = orig_available
+    return msg, calls
+
+
+REFUSAL = (
+    "අනේ AniLanka site එකේ නම් video එකත් එක්කම Sinhala subtitles බලන්න පුළුවන්, "
+    "වෙනම subtitle files නම් දෙන්නේ නැහැ හොඳේ 🌸"
+)
+
+
+def test_subtitle_hint_beats_refusal() -> None:
+    print("\nsubtitle request is routed to the index (no 'no separate files' reply)")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}):
+        add(101, "Solo Leveling S01E03.srt", "Solo Leveling S01E03 | Sinhala Subtitles", date=1000)
+
+        def fake(prompt, system, calls):
+            if system == subtitles.CLASSIFY_PROMPT:
+                return "[[sub:Solo Leveling | - | E3 | -]]"
+            if "SUBTITLE LOOKUP RESULT" in system:
+                return "අන්න Solo Leveling episode 3 එකේ subtitle file එක 🌸"
+            # The chat model would have refused if it had been asked.
+            return REFUSAL
+
+        msg, calls = _run_answer("මට Solo Leveling episode 3 එකේ උපසිරැසි ඕන", fake)
+        check("chat pass skipped", calls, ["classify", "caption"])
+        check("document sent", len(msg.documents), 1)
+        check("right file", msg.documents[0]["document"], "FILE101")
+        caption = msg.documents[0]["kwargs"]["caption"]
+        check("caption is the sub caption", "subtitle file" in caption, True)
+        check("refusal never sent", any(REFUSAL in t for t in msg.texts), False)
+        check("refusal not in caption", REFUSAL in caption, False)
+
+
+def test_subtitle_hint_classify_garbage_uses_title() -> None:
+    print("\nclassifier returns no tag -> title pulled from the message")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}):
+        add(201, "Frieren S01E02.srt", "Frieren S01E02", date=1000)
+
+        def fake(prompt, system, calls):
+            if system == subtitles.CLASSIFY_PROMPT:
+                return "හරි, මම බලන්නම්!"
+            return "අන්න Frieren episode 2 🌸"
+
+        msg, calls = _run_answer("Frieren ep 2 subtitle ekak denna", fake, user_id=782)
+        check("classify then caption", calls, ["classify", "caption"])
+        check("document sent via extracted title", len(msg.documents), 1)
+        check("right file", msg.documents[0]["document"], "FILE201")
+
+        # Classifier obeys the format but leaves the title as "-": the title in
+        # the message still finds the file.
+        def fake_dash(prompt, system, calls):
+            if system == subtitles.CLASSIFY_PROMPT:
+                return "[[sub:- | - | - | -]]"
+            if "No anime title" in system:
+                return "මොන anime එකේ subtitle එකද ඕන? 🌸"
+            return "අන්න Frieren episode 2 🌸"
+
+        msg2, calls2 = _run_answer("Frieren ep 2 subtitle ekak denna", fake_dash, user_id=785)
+        check("dash title -> extracted title used", len(msg2.documents), 1)
+        check("dash title right file", msg2.documents[0]["document"], "FILE201")
+
+        # No title anywhere: she asks which anime instead of guessing.
+        msg3, _ = _run_answer("මට ඒකේ subtitle එක ඕන", fake_dash, user_id=786)
+        check("no title -> nothing sent as document", len(msg3.documents), 0)
+        check("no title -> asks which anime", any("මොන anime" in t for t in msg3.texts), True)
+
+
+def test_subtitle_hint_converts_site_tag() -> None:
+    print("\nclassifier fails and chat emits a site tag -> still a subtitle lookup")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}):
+        add(301, "Solo Leveling Complete.zip", "Solo Leveling Sinhala Subtitles Batch", date=1000)
+
+        def fake(prompt, system, calls):
+            if system == subtitles.CLASSIFY_PROMPT:
+                raise RuntimeError("classifier down")
+            if "SUBTITLE LOOKUP RESULT (live, just now)" in system:
+                return "අන්න Solo Leveling එකේ subtitle files ටික 🌸"
+            return "[[site:Solo Leveling]]"
+
+        # No Latin title in the message, so the heuristic cannot help and the
+        # chat pass runs - where the model picks a site tag by mistake.
+        msg, calls = _run_answer("මට ඒ උපසිරැසි ටික ඕන", fake, user_id=783)
+        check("classify failed, chat ran, caption ran", calls, ["classify", "chat", "caption"])
+        check("document sent", len(msg.documents), 1)
+        check("right file", msg.documents[0]["document"], "FILE301")
+
+
+def test_anime_question_stays_a_site_question() -> None:
+    print("\nplain anime question is not hijacked by the subtitle hint")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}):
+        add(401, "Solo Leveling S01E03.srt", "Solo Leveling S01E03", date=1000)
+
+        def fake(prompt, system, calls):
+            return "අම්මෝ Solo Leveling නම් නියම anime එකක්! 🌸"
+
+        msg, calls = _run_answer("Solo Leveling ගැන කියන්න", fake, user_id=784)
+        check("no classify call", "classify" in calls, False)
+        check("plain chat reply sent", len(msg.texts) > 0, True)
+        check("no document sent", len(msg.documents), 0)
+
+
 def main() -> int:
     print("=" * 60)
     print(" Natsuki subtitle channel tests")
     print("=" * 60)
     test_parse_request()
+    test_looks_like_request()
+    test_extract_title_and_value()
     test_parse_markers()
     test_post_link()
     test_tag_parsing()
@@ -593,6 +797,10 @@ def main() -> int:
     test_subs_command()
     test_answer_sends_document()
     test_answer_multiple_files()
+    test_subtitle_hint_beats_refusal()
+    test_subtitle_hint_classify_garbage_uses_title()
+    test_subtitle_hint_converts_site_tag()
+    test_anime_question_stays_a_site_question()
 
     print("\n" + "=" * 60)
     if _failed:

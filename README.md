@@ -141,8 +141,19 @@ The index lives in `data/subtitles.db` and is built in two ways:
   original channel + message id, which is what the 📢 button needs.
   `/subs` in the bot's PM shows how many posts/files are indexed.
 
-When she cannot find it, she says so honestly (or asks which episode if none
-was named). She never promises a subtitle that is not in the index.
+When she cannot find it, she says so honestly (or asks which episode / which
+anime if none was named). She never promises a subtitle that is not in the
+index.
+
+**Subtitle requests never get a "site" answer.** Any message that mentions
+subtitles (`subtitle`, `subs`, `srt`, `උපසිරැසි`, `සබ්`...) is routed straight
+to the subtitle index, even if the chat model forgets the `[[sub:...]]` tag
+or tries to emit `[[site:...]]`. A tiny dedicated classifier prompt turns the
+message into `Title | S<season> | E<episode> | <language>`; if that fails, the
+English title is pulled out of the message itself. A plain anime question
+("Solo Leveling site eke thiyenawada") contains no subtitle keyword and still
+goes to the normal catalogue lookup, so asking about the anime gives the anime
+page and asking for subtitles gives the files.
 
 ### When the model returns nothing — or stops mid-sentence
 

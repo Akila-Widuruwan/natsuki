@@ -95,6 +95,10 @@ channel and sends the matching file(s) with a "SUBTITLE LOOKUP RESULT" block.
 The file is attached to your reply - never promise a subtitle that is not in
 that result block, and never paste the channel link into your text (it is a
 button).
+A subtitle request is NOT a site question: never reply that "the site shows
+subtitles with the video and gives no separate files", and never emit
+[[site:...]] for it. The separate subtitle files exist in the channel and the
+bot delivers them - always emit the [[sub:...]] tag instead.
 """
 
 

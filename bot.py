@@ -746,6 +746,42 @@ async def _maybe_sticker(msg, chat_id: int, emoji: str, user_text: str) -> bool:
     return True
 
 
+async def _subtitle_request(history: list[dict], prompt: str) -> catalog.Request | None:
+    """
+    Turn a message that asks for subtitles into a [[sub:...]] request.
+
+    A tiny dedicated prompt (short system text, no persona) keeps this cheap
+    and far more reliable than hoping the chat model remembers the tag. When
+    even that fails, the English title is pulled straight out of the message.
+    Never raises: on any failure the caller simply falls back to the normal
+    first generation.
+    """
+    raw = ""
+    try:
+        raw = await gemini.generate(
+            system=subtitles.CLASSIFY_PROMPT,
+            history=history[-4:],
+            user_text=prompt[:1000],
+        )
+    except Exception as exc:  # noqa: BLE001 - classify must never break a reply
+        log.warning("subtitle classify failed: %s", exc)
+    _, req = catalog.split_request(raw or "")
+    if req is not None and req.kind == "sub":
+        if subtitles.parse_request(req.value).title:
+            return req
+        # The model answered with no title (e.g. "[[sub:- | - | - | -]]"):
+        # try the title in the message itself, otherwise ask which anime.
+        title = subtitles.extract_title(prompt)
+        if title:
+            return catalog.Request("sub", subtitles.build_value(title, prompt))
+        return req
+    title = subtitles.extract_title(prompt)
+    if title:
+        log.info("subtitle classify fell back to extracted title=%r", title)
+        return catalog.Request("sub", subtitles.build_value(title, prompt))
+    return None
+
+
 async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str) -> None:
     msg = update.effective_message
     chat = update.effective_chat
@@ -774,24 +810,49 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
     try:
         history = memory.history(chat.id)
         system = persona.system_prompt(chat.title)
-        try:
-            text = await gemini.generate(
-                system=system,
-                history=history,
-                user_text=prompt[:4000],
-            )
-        except ReplyTruncated as exc:
-            # Every model hit the token cap mid-sentence. A trimmed partial
-            # still beats an error bubble.
-            log.warning("reply cut off at token cap - sending trimmed partial")
-            text = trim_partial(exc.partial)
-        text = _tidy(text)
 
-        # [[site:Title]] means she is asking for a real catalogue lookup, and
-        # [[genre:Action]] for a genre listing. She cannot see the site, so we
-        # search it and let her answer again with the live result in front of
-        # her. Only these questions pay for this second call.
-        text, request = catalog.split_request(text)
+        # A message that mentions subtitles is a subtitle request. Route it to
+        # the subtitle index straight away: the chat model sometimes forgets
+        # the [[sub:...]] tag and answers "the site shows subtitles with the
+        # video, no separate files", which is wrong - the files are in the
+        # channel. Classifying it here costs one tiny call and cannot miss.
+        sub_hint = subtitles.configured() and subtitles.looks_like_request(prompt)
+        request = None
+        text = ""
+        if sub_hint:
+            request = await _subtitle_request(history, prompt)
+        if request is None:
+            try:
+                text = await gemini.generate(
+                    system=system,
+                    history=history,
+                    user_text=prompt[:4000],
+                )
+            except ReplyTruncated as exc:
+                # Every model hit the token cap mid-sentence. A trimmed partial
+                # still beats an error bubble.
+                log.warning("reply cut off at token cap - sending trimmed partial")
+                text = trim_partial(exc.partial)
+            text = _tidy(text)
+
+            # [[site:Title]] means she is asking for a real catalogue lookup,
+            # and [[genre:Action]] for a genre listing. She cannot see the
+            # site, so we search it and let her answer again with the live
+            # result in front of her. Only these questions pay for this
+            # second call.
+            text, request = catalog.split_request(text)
+
+            # The hint says subtitle, but the model went for a site lookup:
+            # send it to the subtitle index anyway, with the same title.
+            if sub_hint and request is not None and request.kind == "site":
+                log.info(
+                    "subtitle hint converted site tag %r to a subtitle lookup",
+                    request.value,
+                )
+                request = catalog.Request(
+                    "sub", subtitles.build_value(request.value, prompt)
+                )
+                text = ""
         lookup = None
         # Set when a subtitle lookup found files to send with the answer.
         document = None
