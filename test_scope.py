@@ -152,6 +152,52 @@ def test_no_handler_left_unwrapped() -> None:
     print(f"         open   : {', '.join(open_handlers) or '(none)'}")
 
 
+def test_conflict_logging() -> None:
+    print("\n'other getUpdates request' conflict is logged as one short warning")
+    import logging
+    from telegram.error import Conflict
+
+    class Ctx:
+        def __init__(self, err) -> None:
+            self.error = err
+
+    records: list[logging.LogRecord] = []
+
+    class Grab(logging.Handler):
+        def emit(self, record) -> None:
+            records.append(record)
+
+    grab = Grab()
+    bot.log.addHandler(grab)
+    old_last = bot._conflict_last
+    try:
+        bot._conflict_last = 0.0
+        asyncio.run(bot.on_error(None, Ctx(Conflict("terminated by other getUpdates request"))))
+        asyncio.run(bot.on_error(None, Ctx(Conflict("terminated by other getUpdates request"))))
+        check("first conflict logged once", len(records), 1)
+        rec = records[0]
+        check("conflict is a warning", rec.levelno, logging.WARNING)
+        check("no traceback attached", rec.exc_info, None)
+        check("message explains the fix", "only ONE" in rec.getMessage(), True)
+
+        bot._conflict_last = 0.0
+        records.clear()
+        asyncio.run(bot.on_error(None, Ctx(RuntimeError("boom"))))
+        check("other errors still log with traceback", records[0].levelno, logging.ERROR)
+        check("other errors keep exc_info", records[0].exc_info is not None, True)
+    finally:
+        bot._conflict_last = old_last
+        bot.log.removeHandler(grab)
+
+    f = bot._DropConflict()
+    mk = lambda exc: logging.LogRecord("x", logging.ERROR, __file__, 1, "m", (), (type(exc), exc, None))
+    check("filter drops Conflict traceback", f.filter(mk(Conflict("x"))), False)
+    check("filter keeps other errors", f.filter(mk(ValueError("x"))), True)
+    check("filter keeps plain records", f.filter(logging.LogRecord("x", logging.INFO, __file__, 1, "m", (), None)), True)
+    check("filter installed on PTB updater logger",
+          any(isinstance(flt, bot._DropConflict) for flt in logging.getLogger("telegram.ext._updater").filters), True)
+
+
 def test_config_parsing() -> None:
     print("\n.env parsing")
     check("group id parsed as negative int", isinstance(GROUP, int), True)
@@ -190,6 +236,7 @@ def main() -> int:
     test_locked_to_group()
     test_decorator_blocks()
     test_no_handler_left_unwrapped()
+    test_conflict_logging()
     test_config_parsing()
     test_wrong_group_text()
 

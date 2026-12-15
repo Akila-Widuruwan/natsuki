@@ -720,6 +720,22 @@ A webhook is registered, so polling refuses to start. Either you are running
 `run.bat` while Render is also live (close one), or you switched back to your PC
 without clearing it: `python bot.py --clear-webhook`.
 
+**`Conflict: terminated by other getUpdates request; make sure that only one bot instance is running`**
+Two copies of the bot are polling the same token at the same time — typically
+the copy on your PC and the copy on the server (Pella). Telegram allows only
+one; the loser gets this error every few seconds and the winner answers the
+chat. The bot now prints it as one short warning per minute instead of a long
+traceback, but the fix is operational: run **one** instance.
+
+- Want the server to be the live bot? Close the local window (or don't start
+  `run.bat`). Check with `tasklist | findstr python` — nothing should be listed.
+- Want to test on your PC? Stop the server app first, or make a second test bot
+  with @BotFather and put its token in the PC's `.env`.
+- Remember `data/` is per machine: the subtitle index (`data/subtitles.db`),
+  chat memory (`data/natsuki.db`), rename prefix and thumbnail
+  (`data/renamer.json`, `data/thumb.jpg`) do not move between PC and server.
+  Backfill subtitles / set the thumbnail on the instance that actually answers.
+
 **Render deploy fails, or the service starts then goes unhealthy**
 The health check is `/health`. If that 404s or errors, Render marks the deploy
 bad. Check the logs for `webhook set ->` and `listening on 0.0.0.0:10000`. A

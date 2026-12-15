@@ -31,7 +31,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Conflict, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -87,6 +87,25 @@ except Exception:
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 
+
+class _DropConflict(logging.Filter):
+    """
+    Hide PTB's giant traceback for "another instance is polling" errors.
+
+    Two copies of the bot polling the same token (PC + server) make Telegram
+    answer 409 Conflict to the loser every few seconds. The situation is real
+    but the 40-line traceback per retry is not useful - on_error() prints one
+    readable, rate-limited warning instead.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info and isinstance(record.exc_info[1], Conflict):
+            return False
+        return True
+
+
+logging.getLogger("telegram.ext._updater").addFilter(_DropConflict())
+
 # --------------------------------------------------------------------------
 # Runtime state
 # --------------------------------------------------------------------------
@@ -106,6 +125,9 @@ _last_photo: dict[int, str] = {}
 
 # PM subtitle-channel backfill progress per admin (replies every N forwards).
 _backfill_seen: dict[int, int] = {}
+
+# Last time the "another instance is polling" warning was logged (monotonic).
+_conflict_last = 0.0
 
 # Trigger names, split by script.
 _ASCII_TRIGGERS = [w for w in config.TRIGGER_WORDS if w.isascii()]
@@ -1709,10 +1731,26 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _answer(update, context, prompt)
 
 
+def _warn_conflict() -> None:
+    """One readable line per minute instead of a traceback every few seconds."""
+    global _conflict_last
+    now = time.monotonic()
+    if now - _conflict_last < 60.0:
+        return
+    _conflict_last = now
+    log.warning(
+        "Conflict: another copy of the bot is polling this token - only ONE may "
+        "run at a time (stop the PC copy or the server copy). Retrying..."
+    )
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     err = context.error
     if isinstance(err, Forbidden):
         log.warning("blocked by user")
+        return
+    if isinstance(err, Conflict):
+        _warn_conflict()
         return
     log.error("handler error: %s", err, exc_info=err)
 
