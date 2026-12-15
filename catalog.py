@@ -17,6 +17,7 @@ here, and gives her a second pass with the real result in the prompt.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import logging
 import re
@@ -41,7 +42,10 @@ CACHE_TTL = 300.0
 # every message.
 FAIL_TTL = 30.0
 CACHE_MAX = 200
-REQUEST_TIMEOUT = 8.0
+REQUEST_TIMEOUT = 10.0
+# One quick retry: the site is a serverless function and the first hit after a
+# quiet spell can take longer than a normal request.
+RETRY_DELAY = 0.5
 
 # query (casefolded) -> (expires_at, hits or None on failure)
 _CACHE: dict[str, tuple[float, list[dict] | None]] = {}
@@ -61,13 +65,15 @@ class Request(NamedTuple):
     value: str
 
 
-# Fields worth keeping from the API response. The full payload carries long
-# Sinhala synopses we have no use for; genres are kept so a genre answer can be
-# filtered on the real label instead of trusting a description match.
+# Fields worth keeping from the API response. The description is kept (clipped)
+# so an "explain this anime" answer can lean on the site's own synopsis.
 _KEEP = (
     "id", "title", "romaji", "episodes", "format",
     "seasonYear", "status", "averageScore", "isDub", "quality", "genres",
+    "description",
 )
+# How much of the site synopsis goes into the prompt block.
+SYNOPSIS_MAX = 500
 
 # "Season 2" typed by a human vs "Season 02" stored on the site. The site's
 # search is a plain substring match, so without this a season request finds
@@ -147,7 +153,19 @@ def _shape(item: dict) -> dict:
     hit["genres"] = [
         str(g).strip() for g in (item.get("genres") or []) if str(g).strip()
     ]
+    desc = item.get("description")
+    if isinstance(desc, str):
+        desc = re.sub(r"<[^>]+>", " ", desc)
+        desc = " ".join(desc.split())
+    else:
+        desc = ""
+    hit["description"] = desc
     return hit
+
+
+def _clip(text: str, limit: int = SYNOPSIS_MAX) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 async def search(query: str, *, limit: int = 5) -> list[dict] | None:
@@ -165,17 +183,26 @@ async def search(query: str, *, limit: int = 5) -> list[dict] | None:
     if cached and cached[0] > now:
         return cached[1]
 
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-            response = await client.get(
-                SEARCH_ENDPOINT,
-                params={"q": q},
-                headers={"Accept": "application/json"},
-            )
-            response.raise_for_status()
-            payload = response.json()
-    except Exception as exc:  # network, timeout, bad JSON, 5xx
-        log.warning("catalog search failed for %r: %s", q, exc)
+    payload = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                response = await client.get(
+                    SEARCH_ENDPOINT,
+                    params={"q": q},
+                    headers={"Accept": "application/json"},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            last_exc = None
+            break
+        except Exception as exc:  # network, timeout, bad JSON, 5xx
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(RETRY_DELAY)
+    if last_exc is not None:
+        log.warning("catalog search failed for %r: %s", q, last_exc)
         _remember(key, now + FAIL_TTL, None)
         return None
 
@@ -475,6 +502,12 @@ def prompt_block(query: str, result: dict) -> str:
     """
     The second-pass prompt addition. Written in English for precision; the
     persona already instructs the model to answer in Sinhala.
+
+    The user may have asked two very different things about a title: "is it on
+    the site?" or "tell me about this anime" (story, characters, rating). The
+    block carries the live site facts either way, but tells her to answer the
+    actual question - with her own anime knowledge when that is what was asked,
+    not just "it is on the site".
     """
     lines = ["", "=== SITE LOOKUP RESULT (live, just now) ==="]
     lines.append(f'Lookup query: "{query}"')
@@ -482,8 +515,14 @@ def prompt_block(query: str, result: dict) -> str:
     if not result.get("ok"):
         lines.append("The site search could not be reached just now.")
         lines.append(
-            "Tell the user you could not check at the moment. A search button is "
-            "attached to your reply - do NOT paste the URL into your text."
+            "If the user asked about the anime itself (story, characters, rating, "
+            "is it good): answer from your OWN knowledge about that anime, and add "
+            "that you could not check the site right now."
+        )
+        lines.append(
+            "If the user only asked whether it is on the site / for the link: say "
+            "you could not check at the moment. A search button is attached - do "
+            "NOT paste the URL into your text."
         )
         lines.append(f"Search page: {search_url(query)}")
         lines.append("Do NOT say whether the title is or is not on the site.")
@@ -504,14 +543,24 @@ def prompt_block(query: str, result: dict) -> str:
             lines.append(
                 f"Tell the user Season {season} is not on the site right now, gently."
             )
+        lines.append(
+            "If the user asked about the anime itself (story, characters, rating), "
+            "answer that from your OWN knowledge as well."
+        )
     elif not result.get("hit"):
         lines.append("ON THE SITE: NO - nothing in the catalogue matches this title.")
         lines.append(f"Search page: {search_url(query)}")
         lines.append(f"Request page: {REQUEST_URL}")
         lines.append(
-            "Tell the user it is not on the site right now, gently. The search "
-            "and request links are attached as buttons, so do NOT paste the URLs "
-            "into your text - just mention that they can search or request it."
+            "If the user asked about the anime itself (story, characters, rating, "
+            "is it good): STILL answer from your OWN knowledge about that anime - "
+            "not being on the site does not stop you. Then mention gently that it "
+            "is not on the site right now; the search and request links are "
+            "attached as buttons, so do NOT paste the URLs into your text."
+        )
+        lines.append(
+            "If the user only asked whether it is on the site: tell them it is not "
+            "on the site right now, gently, and that they can request it."
         )
     else:
         hit = result["hit"]
@@ -531,11 +580,15 @@ def prompt_block(query: str, result: dict) -> str:
         if hit.get("status"):
             facts.append(str(hit["status"]))
         if hit.get("averageScore"):
-            facts.append(f"score {hit['averageScore']}")
+            facts.append(f"site score {hit['averageScore']}")
         if hit.get("isDub"):
             facts.append("has a dub")
+        if hit.get("genres"):
+            facts.append("genres " + ", ".join(hit["genres"]))
         if facts:
             lines.append("Details: " + " | ".join(facts))
+        if hit.get("description"):
+            lines.append(f"Site synopsis: {_clip(hit['description'])}")
 
         if result.get("loose"):
             lines.append(
@@ -549,15 +602,31 @@ def prompt_block(query: str, result: dict) -> str:
             for other in others:
                 lines.append(f"  - {other['title']} -> {other['url']}")
 
+        lines.append("Answer the user's ACTUAL question - do not just say 'it is on the site':")
         lines.append(
-            "Tell the user it IS on the site. The page link is attached to your "
-            "reply as a tappable button automatically, and the anime's banner "
-            "image is sent with it - do NOT paste the URL into your text and do "
-            "not describe the picture. You may mention the episode count or year."
+            "- Asked about the anime itself (tell me about it, story, characters, "
+            "rating, is it good, should I watch it): write 4-6 natural Sinhala "
+            "sentences (roughly 60-90 words). Cover: what the story is about, 2-3 "
+            "main characters by name, how it is rated/received (use the site score "
+            "if there is one and your own knowledge of its reputation), and that it "
+            "is on AniLanka. Lean on your own knowledge of the anime - the site "
+            "data alone is too thin."
+        )
+        lines.append(
+            "- Asked only whether it is on the site / can I watch it / for the "
+            "link: keep it short - yes, it is on the site."
+        )
+        lines.append(
+            "The page link is attached to your reply as a tappable button and the "
+            "anime's banner image is sent with it - do NOT paste the URL into your "
+            "text and do not describe the picture."
         )
 
     lines.append("The lookup is already done - do NOT write another [[site:...]] tag.")
-    lines.append("Answer in Sinhala, in character, short and cute.")
+    lines.append(
+        "Answer in Sinhala, in character. Short and cute for a simple question; "
+        "give the fuller 4-6 sentence answer when the user asked about the anime itself."
+    )
     return "\n".join(lines)
 
 

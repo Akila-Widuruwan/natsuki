@@ -82,7 +82,18 @@ try:
     _file.setFormatter(_fmt)
     log.addHandler(_file)
 except Exception:
-    pass
+    _file = None
+
+# Other modules (catalog, gemini, subtitles, ...) log through their own
+# loggers, which propagate to the root logger - and root has no handlers, so
+# their warnings only reached the console via logging.lastResort and never
+# made it into the log file. Give them the same handlers so a failed site
+# lookup or a Gemini hiccup leaves a trace in data/natsuki.log.
+for _name in ("catalog", "gemini", "subtitles", "stickers", "renamer", "memory"):
+    _module_log = logging.getLogger(_name)
+    _module_log.addHandler(_console)
+    if _file is not None:
+        _module_log.addHandler(_file)
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)

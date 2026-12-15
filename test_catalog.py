@@ -44,7 +44,7 @@ SAMPLE = [
         "id": 70,
         "title": "Attack On Titan Final Season : part 03",
         "romaji": "",
-        "description": "long sinhala synopsis that should not reach the prompt",
+        "description": "අවසන් කොටසේ කතාව ටයිටන්ස් ලා සහ එල්ඩියා අතර අවසන් සටන ගැන ය.",
         "episodes": 2,
         "format": "SPECIAL",
         "seasonYear": 2023,
@@ -52,6 +52,7 @@ SAMPLE = [
         "averageScore": 9.1,
         "isDub": False,
         "quality": "HD",
+        "genres": ["Action", "Drama"],
         "bannerImage": "https://example.invalid/banner.jpg",
     },
     {
@@ -91,6 +92,8 @@ class FakeClient:
     # Optional: q -> list of raw result dicts, for tests that need the site to
     # answer differently for different queries (e.g. "Season 2" vs "Season 02").
     router = None
+    # Raise on the first N calls, then behave normally (retry test).
+    fail_first = 0
 
     def __init__(self, *args, **kwargs) -> None:
         pass
@@ -103,6 +106,9 @@ class FakeClient:
 
     async def get(self, url, params=None, headers=None):
         FakeClient.calls.append({"url": url, "params": params})
+        if FakeClient.fail_first > 0:
+            FakeClient.fail_first -= 1
+            raise RuntimeError("temporary timeout")
         if FakeClient.mode == "error":
             raise RuntimeError("connection refused")
         if FakeClient.mode == "empty":
@@ -117,6 +123,7 @@ def with_fake_site():
     catalog.clear_cache()
     FakeClient.calls = []
     FakeClient.router = None
+    FakeClient.fail_first = 0
 
 
 # --------------------------------------------------------------------------
@@ -186,11 +193,16 @@ def test_shape_strips_payload() -> None:
     print("\nonly useful fields reach the prompt")
 
     hit = catalog._shape(SAMPLE[0])
-    check("description dropped", "description" in hit, False)
+    check("description kept for the prompt", hit["description"], SAMPLE[0]["description"])
     check("raw image keys dropped", "bannerImage" in hit, False)
     check("episodes kept", hit["episodes"], 2)
     check("url built from id", hit["url"], f"{catalog.SITE_URL}/anime/70")
     check("banner kept as the card image", hit["image"], SAMPLE[0]["bannerImage"])
+
+    # HTML tags and runs of whitespace are cleaned out of the synopsis.
+    dirty = catalog._shape({"id": 3, "title": "X", "description": "<p>Hello   <b>world</b></p>"})
+    check("synopsis tags stripped", dirty["description"], "Hello world")
+    check("no description -> empty string", catalog._shape({"id": 4, "title": "Y"})["description"], "")
 
     # Titles with no banner fall back to the poster.
     poster_only = catalog._shape({
@@ -235,6 +247,28 @@ async def test_search_failure_is_not_empty() -> None:
     check("empty query short-circuits", await catalog.search("   "), [])
 
 
+async def test_search_retries_once() -> None:
+    print("\nsearch: one retry after a network error")
+
+    old_delay = catalog.RETRY_DELAY
+    catalog.RETRY_DELAY = 0.0
+    try:
+        with_fake_site()
+        FakeClient.mode = "ok"
+        FakeClient.fail_first = 1
+        hits = await catalog.search("Witch Hat Atelier")
+        check("retry recovered the search", len(hits), 2)
+        check("asked twice", len(FakeClient.calls), 2)
+
+        with_fake_site()
+        FakeClient.mode = "error"
+        got = await catalog.search("Naruto")
+        check("persistent failure -> None", got, None)
+        check("two attempts made", len(FakeClient.calls), 2)
+    finally:
+        catalog.RETRY_DELAY = old_delay
+
+
 async def test_lookup_outcomes() -> None:
     print("\nlookup: found / not found / unreachable")
 
@@ -277,8 +311,26 @@ def test_prompt_block() -> None:
     check("yes case includes the page link", hit["url"] in block, True)
     check("yes case forbids a second tag", "do NOT write another" in block, True)
     check("yes case tells her a banner is attached", "banner" in block.lower(), True)
-    check("description never leaks into prompt", "long sinhala synopsis" in block, False)
     check("episode count offered", "13 episodes" in block, True)
+    check("info question: uses own knowledge", "your own knowledge" in block, True)
+    check("info question: names characters", "characters" in block.lower(), True)
+    check("info question: not just 'on the site'", "do not just say" in block.lower(), True)
+
+    # The site synopsis reaches the block (clipped), so an "explain it" answer
+    # has the site's own facts to lean on.
+    syn_hit = catalog._shape(SAMPLE[0])
+    block_syn = catalog.prompt_block("Attack on Titan", {
+        "ok": True, "query": "Attack on Titan", "hit": syn_hit,
+        "others": [], "loose": False,
+    })
+    check("synopsis reaches the prompt", SAMPLE[0]["description"] in block_syn, True)
+    check("genres listed", "genres" in block_syn, True)
+    long_hit = catalog._shape({"id": 8, "title": "Long", "description": "අ" * 900})
+    block_long = catalog.prompt_block("Long", {
+        "ok": True, "query": "Long", "hit": long_hit, "others": [], "loose": False,
+    })
+    syn_line = [ln for ln in block_long.splitlines() if ln.startswith("Site synopsis:")][0]
+    check("synopsis clipped to the limit", len(syn_line) <= catalog.SYNOPSIS_MAX + 20, True)
 
     block = catalog.prompt_block("Naruto", {
         "ok": True, "query": "Naruto", "hit": None, "others": [], "loose": False,
@@ -287,12 +339,14 @@ def test_prompt_block() -> None:
     check("no case gives the search link", "/search?q=Naruto" in block, True)
     check("no case gives the request page", catalog.REQUEST_URL in block, True)
     check("no case has no anime link", "/anime/" in block, False)
+    check("no case still allows own knowledge", "OWN knowledge" in block, True)
 
     block = catalog.prompt_block("Naruto", {
         "ok": False, "query": "Naruto", "hit": None, "others": [], "loose": False,
     })
     check("unreachable case admits it", "could not be reached" in block, True)
     check("unreachable case forbids a verdict", "Do NOT say whether" in block, True)
+    check("unreachable case allows own knowledge", "OWN knowledge" in block, True)
 
 
 def test_ensure_link() -> None:
@@ -679,6 +733,7 @@ def main() -> None:
     test_fallback_text()
     asyncio.run(test_search_ok_and_cache())
     asyncio.run(test_search_failure_is_not_empty())
+    asyncio.run(test_search_retries_once())
     asyncio.run(test_lookup_outcomes())
     asyncio.run(test_banner_send())
     asyncio.run(test_long_caption())

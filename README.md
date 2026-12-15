@@ -81,6 +81,34 @@ a specific title pay for the second call; everything else is unchanged. The
 links ride on the inline keyboard, so the model cannot drop or misspell them —
 the same URLs are stripped from her text so they are not shown twice.
 
+### Anime questions (not just the site)
+
+She is not limited to "is it on the site?". Any question about a title —
+*"Aoashi anime එක ගැන විස්තර ටිකක් කියන්න"*, *"characters කවුද?"*, *"rating එක
+කීයද?"*, *"බලන්න හොඳද?"* — uses the same lookup, then answers the **actual
+question**:
+
+> **you:** Aoashi anime එක ගැන විස්තර ටිකක් කියන්න
+> **නෙතුකි:** *[banner]* අම්මෝ Aoashi Season 2 එක නම් පට්ට sports anime එකක් ⚽
+> Ashito ගේ football ගමන… Tokyo City Esperion කණ්ඩායමේ A Team එකට ගිහින්…
+> site එකේ score එකත් 8.1ක් තියෙනවා… 🌸
+> **🎬 Anime එක බලන්න** → `/anime/21`
+
+- The lookup block now carries the site's own facts — score, genres, episodes,
+  year, status, plus the site synopsis (clipped to 500 chars) — and tells her to
+  write a 4–6 sentence answer from **both** those facts and her own anime
+  knowledge (premise, main characters, studio, rating/reception).
+- **The anime's banner image is sent with the answer** (photo + caption +
+  button), not only for "is it on the site" questions.
+- If the title is **not** on the site, she still answers about the anime from
+  her own knowledge, then gently says it is not on the site yet and offers the
+  request button.
+- If the site cannot be reached, she says she could not check the site just
+  now but still answers about the anime. A failed search is retried once (the
+  site is a serverless function and the first hit can be slow).
+- Module logs (`catalog`, `gemini`, `subtitles`, …) now also go to
+  `data/natsuki.log`, so a failed lookup shows the real reason there.
+
 ### Seasons
 
 She asks the site for the **whole title, season included** — not just the name:
