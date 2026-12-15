@@ -26,6 +26,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputFile,
+    InputMediaDocument,
     LinkPreviewOptions,
     Update,
 )
@@ -45,6 +46,7 @@ import config
 import persona
 import renamer
 import stickers
+import subtitles
 import webserver
 from gemini import (
     AllKeysExhausted,
@@ -101,6 +103,9 @@ _sticker_last: dict[int, float] = {}
 # convenience for "/rename" and "/set_thumb" when you do not reply to the file.
 _last_doc: dict[int, dict] = {}
 _last_photo: dict[int, str] = {}
+
+# PM subtitle-channel backfill progress per admin (replies every N forwards).
+_backfill_seen: dict[int, int] = {}
 
 # Trigger names, split by script.
 _ASCII_TRIGGERS = [w for w in config.TRIGGER_WORDS if w.isascii()]
@@ -220,6 +225,8 @@ def _chat_allowed(update: Update) -> bool:
     if not config.ALLOWED_CHAT_IDS:
         return True
     if chat.id in config.ALLOWED_CHAT_IDS:
+        return True
+    if config.SUBTITLE_CHAT_ID and chat.id == config.SUBTITLE_CHAT_ID:
         return True
     user = update.effective_user
     return bool(chat.type == "private" and user and user.id in config.ADMIN_IDS)
@@ -522,6 +529,73 @@ async def _send_photo(msg, text: str, image: str, buttons=None) -> bool:
     return True
 
 
+async def _send_subtitle_files(msg, result: dict, text: str, buttons=None) -> bool:
+    """
+    Send the subtitle file(s) found in the channel index.
+
+    One file: a normal document reply with the caption and the channel-post
+    button. Several files (an album, or a batch): one media group - Telegram
+    does not allow inline buttons on a media group, so the button rides on a
+    tiny follow-up message instead.
+
+    Returns False if Telegram refused the upload, so the caller can fall back
+    to a plain text answer.
+    """
+    files = (result or {}).get("files") or []
+    if not files:
+        return False
+    caption, rest = _split_caption(text)
+    markup = _keyboard(buttons)
+
+    if len(files) == 1:
+        file_id = files[0]["file_id"]
+        try:
+            await msg.reply_document(
+                document=file_id,
+                caption=caption,
+                reply_markup=markup,
+                do_quote=True,
+            )
+        except TypeError:
+            # Signature drift between PTB versions.
+            try:
+                await msg.reply_document(document=file_id, caption=caption, reply_markup=markup)
+            except Exception as exc:
+                log.warning("subtitle send failed: %s", exc)
+                return False
+        except Exception as exc:
+            log.warning("subtitle send failed: %s", exc)
+            return False
+        if rest:
+            await _send(msg, rest)
+        return True
+
+    media = [
+        InputMediaDocument(
+            media=f["file_id"],
+            caption=caption if i == 0 else None,
+        )
+        for i, f in enumerate(files[: subtitles.MAX_FILES])
+    ]
+    try:
+        await msg.reply_media_group(media=media, do_quote=True)
+    except TypeError:
+        try:
+            await msg.reply_media_group(media=media)
+        except Exception as exc:
+            log.warning("subtitle album send failed: %s", exc)
+            return False
+    except Exception as exc:
+        log.warning("subtitle album send failed: %s", exc)
+        return False
+
+    if markup:
+        await _send(msg, "📢 Channel post එක බලන්න", buttons=buttons)
+    if rest:
+        await _send(msg, rest)
+    return True
+
+
 async def _typing(chat, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
@@ -719,6 +793,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         # her. Only these questions pay for this second call.
         text, request = catalog.split_request(text)
         lookup = None
+        # Set when a subtitle lookup found files to send with the answer.
+        document = None
         fallback = ""
         buttons: list[list[tuple[str, str]]] = []
         if request:
@@ -740,6 +816,19 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
                     block = catalog.genre_prompt_block(request.value, genre)
                     buttons = catalog.genre_buttons(genre)
                     fallback = catalog.fallback_text("genre", request.value, genre)
+                elif request.kind == "sub":
+                    sub = subtitles.resolve(request.value)
+                    log.info(
+                        "subtitle lookup value=%r reason=%s files=%d",
+                        request.value,
+                        sub["reason"],
+                        len(sub.get("files") or []),
+                    )
+                    block = subtitles.prompt_block(sub)
+                    buttons = subtitles.buttons_for(sub)
+                    fallback = subtitles.fallback_caption(sub)
+                    if sub["reason"] == "ok" and sub.get("files"):
+                        document = sub
                 else:
                     lookup = await catalog.lookup(request.value)
                     log.info(
@@ -810,8 +899,15 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
 
         if text:
             sent = False
+            if document:
+                # Subtitle files found in the channel index. A text message
+                # cannot be edited into a document, so the placeholder goes and
+                # the file(s) take its place.
+                await _drop_loading(loading)
+                loading = None
+                sent = await _send_subtitle_files(msg, document, text, buttons)
             image = ((lookup or {}).get("hit") or {}).get("image")
-            if image:
+            if not sent and image:
                 # The banner turns the reply into a card. A text message cannot
                 # be edited into a photo, so the placeholder goes and the photo
                 # takes its place.
@@ -979,6 +1075,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/models - model chain එක",
             "/welcome - welcome message එක preview කරන්න",
             "/stickers - sticker pack එකේ තත්ත්වය",
+            "`/subs` - subtitle index status (PM)",
             "",
             "*File tools (PM only)*",
             "`/set_prefix <text>` - prefix for renamed subtitle files",
@@ -1064,6 +1161,27 @@ def _doc_info(document) -> dict:
         "file_name": document.file_name or "",
         "file_size": document.file_size or 0,
     }
+
+
+def _forward_origin(msg) -> tuple[int | None, int | None]:
+    """(channel id, original message id) of a message forwarded from a channel."""
+    origin = getattr(msg, "forward_origin", None)
+    chat = getattr(origin, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    msg_id = getattr(origin, "message_id", None)
+    if chat_id is None:
+        # Older Bot API field names, kept as a fallback.
+        fwd_chat = getattr(msg, "forward_from_chat", None)
+        chat_id = getattr(fwd_chat, "id", None)
+        msg_id = getattr(msg, "forward_from_message_id", None)
+    return chat_id, msg_id
+
+
+def _epoch(value) -> int:
+    """Telegram dates arrive as datetime (or a plain timestamp in tests)."""
+    if hasattr(value, "timestamp"):
+        return int(value.timestamp())
+    return int(value or 0)
 
 
 def _caption_command(text: str) -> tuple[str, str]:
@@ -1296,6 +1414,38 @@ async def on_pm_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not msg or not chat or not user or chat.type != "private" or not is_admin(update):
         return
 
+    # Old posts forwarded from the subtitle channel are a backfill for the
+    # subtitle index, not files to rename. The forward keeps the original
+    # channel id + message id, which is what the "Channel post" link needs.
+    origin_chat_id, origin_msg_id = _forward_origin(msg)
+    if (
+        config.SUBTITLE_CHAT_ID
+        and origin_chat_id == config.SUBTITLE_CHAT_ID
+        and origin_msg_id
+    ):
+        if msg.document is not None:
+            doc = _doc_info(msg.document)
+            subtitles.index_post(
+                chat_id=origin_chat_id,
+                message_id=int(origin_msg_id),
+                file_id=doc["file_id"],
+                file_name=doc["file_name"],
+                mime_type=getattr(msg.document, "mime_type", "") or "",
+                file_size=doc["file_size"],
+                caption=msg.caption or "",
+                date=_epoch(getattr(msg, "date", None)),
+                album_id=getattr(msg, "media_group_id", None),
+            )
+            seen = _backfill_seen.get(user.id, 0) + 1
+            _backfill_seen[user.id] = seen
+            if seen == 1 or seen % 25 == 0:
+                st = subtitles.stats()
+                await msg.reply_text(
+                    f"📥 Indexing subtitle posts… {st['albums']} posts / "
+                    f"{st['count']} files so far."
+                )
+        return
+
     if msg.document is not None:
         doc = _doc_info(msg.document)
         _last_doc[user.id] = doc
@@ -1332,6 +1482,67 @@ async def on_pm_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(
             "🖼 Reply /set_thumb to use this photo as the thumbnail for renamed files."
         )
+
+
+async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Index new subtitle posts from the subtitle channel.
+
+    The bot is an admin there, so Telegram delivers every channel post. No AI,
+    no reply - just store the file so a subtitle request can find it later.
+    """
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or not config.SUBTITLE_CHAT_ID:
+        return
+    if chat.id != config.SUBTITLE_CHAT_ID or msg.document is None:
+        return
+    doc = msg.document
+    subtitles.index_post(
+        chat_id=chat.id,
+        message_id=msg.message_id,
+        file_id=doc.file_id,
+        file_name=doc.file_name or "",
+        mime_type=doc.mime_type or "",
+        file_size=doc.file_size or 0,
+        caption=msg.caption or "",
+        date=_epoch(getattr(msg, "date", None)),
+        album_id=getattr(msg, "media_group_id", None),
+    )
+    log.info(
+        "indexed subtitle post chat=%s msg=%s file=%r",
+        chat.id, msg.message_id, doc.file_name,
+    )
+
+
+async def cmd_subs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin, PM: subtitle index status + how to backfill old posts."""
+    if not _pm_admin(update):
+        return
+    msg = update.effective_message
+    if not config.SUBTITLE_CHAT_ID:
+        await msg.reply_text("SUBTITLE_CHAT_ID is not set.")
+        return
+    st = subtitles.stats()
+    lines = [
+        "*Subtitle index*",
+        f"channel: {config.SUBTITLE_CHAT_ID}",
+        f"posts: {st['albums']} | files: {st['count']}",
+    ]
+    if st["last"]:
+        lines.append(
+            "last indexed: " + time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last"]))
+        )
+    if st["samples"]:
+        lines.append("recent: " + " · ".join(s[:40] for s in st["samples"][:3]))
+    lines.append("")
+    lines.append("New posts are indexed automatically.")
+    lines.append("Old posts: forward them from the channel to me here in PM.")
+    text = "\n".join(lines)
+    try:
+        await msg.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        await msg.reply_text(text.replace("*", ""))
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1411,6 +1622,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
     if not msg or not msg.text or not chat:
+        return
+    # Channels (the subtitle channel) are index-only: never chat there.
+    if chat.type == "channel":
         return
 
     bot_user = context.bot
@@ -1540,6 +1754,7 @@ def build_app(webhook: bool = False) -> Application:
     app.add_handler(CommandHandler("welcome", _allowed_only(cmd_welcome)))
     app.add_handler(CommandHandler("sticker", _allowed_only(cmd_sticker)))
     app.add_handler(CommandHandler("stickers", _allowed_only(cmd_stickers)))
+    app.add_handler(CommandHandler("subs", _allowed_only(cmd_subs)))
     app.add_handler(CommandHandler("set_prefix", _allowed_only(cmd_set_prefix)))
     app.add_handler(CommandHandler("del_prefix", _allowed_only(cmd_del_prefix)))
     app.add_handler(CommandHandler("rename", _allowed_only(cmd_rename)))
@@ -1548,6 +1763,11 @@ def build_app(webhook: bool = False) -> Application:
     # Someone joining the group (or the bot itself being added). Not wrapped:
     # it needs to see a wrong-group add so it can decline politely.
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
+    # New posts in the subtitle channel (the bot is an admin there). Wrapped:
+    # _chat_allowed explicitly allows SUBTITLE_CHAT_ID.
+    app.add_handler(
+        MessageHandler(filters.Document.ALL & filters.ChatType.CHANNEL, _allowed_only(on_channel_post))
+    )
     # Subtitle files / photos sent to the bot in PM (file tools, no AI).
     app.add_handler(
         MessageHandler(filters.Document.ALL | filters.PHOTO, _allowed_only(on_pm_media))

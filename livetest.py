@@ -95,6 +95,13 @@ class FakeMessage:
         self.notes.append("[sticker 🤔 while thinking]")
         return _Sticker()
 
+    async def reply_document(self, document=None, **kwargs) -> None:
+        self.sent.append(f"[file {document}] {kwargs.get('caption') or ''}")
+
+    async def reply_media_group(self, media=None, **kwargs) -> None:
+        names = ", ".join(str(getattr(m, "media", "")) for m in (media or []))
+        self.sent.append(f"[album {names}]")
+
     async def edit_text(self, text: str, **kwargs) -> None:
         if self.sent:
             self.sent[-1] = text

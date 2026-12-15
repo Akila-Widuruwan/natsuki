@@ -159,6 +159,14 @@ CHANNEL_URL = (os.getenv("CHANNEL_URL") or "https://t.me/AniLankaMain").strip()
 COMMUNITY = (os.getenv("COMMUNITY") or "AniLanka Community").strip()
 
 # --------------------------------------------------------------------------
+# Subtitle channel
+# --------------------------------------------------------------------------
+# Private channel where the completed-anime subtitles are posted. The bot is
+# an admin there, so it receives every new post; old posts are backfilled by
+# forwarding them to the bot in PM. Set 0 to disable the feature.
+SUBTITLE_CHAT_ID = _int("SUBTITLE_CHAT_ID", -1005698953558)
+
+# --------------------------------------------------------------------------
 # Behaviour
 # --------------------------------------------------------------------------
 BOT_NAME = (os.getenv("BOT_NAME") or "Natsuki").strip()
@@ -167,7 +175,7 @@ BOT_NAME_SI = (os.getenv("BOT_NAME_SI") or "නෙතුකි").strip()
 # Bumped when behaviour changes, so /ping can tell you which copy is running.
 # Useful when the same bot lives on a PC and a host and you are not sure which
 # one answered.
-BOT_VERSION = "1.13"
+BOT_VERSION = "1.14"
 
 # Greet people who join a group.
 WELCOME_ENABLED = (os.getenv("WELCOME_ENABLED") or "true").strip().lower() not in {

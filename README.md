@@ -116,6 +116,34 @@ the anime pages. If nothing is tagged, she says so and points at 📝 Request
 instead of padding the list with loose matches. Genres are matched in English
 (`Action`, `Romance`, `Slice of Life`), whatever language the question is in.
 
+### Subtitles
+
+> **you:** Solo Leveling episode 3 subtitle ekak denna
+> **නෙතුකි:** *[sends Solo Leveling S01E03.srt]* අන්න Solo Leveling episode 3
+> එකේ subtitle file එක 🌸
+> **📢 Channel post** → the original post in the subtitle channel
+
+She looks for subtitle files in the private **Sinhala Subtitles Completed**
+channel (`SUBTITLE_CHAT_ID`, the bot is an admin there). Both kinds of posts
+work: one file per episode, and batch posts (a zip or an album of episode
+files). For a batch she sends the whole pack; for an episode inside an album
+she sends only that episode's file. Several files go out together as one
+Telegram album, with the channel-post button on a short follow-up message
+(Telegram does not allow buttons on media groups).
+
+The index lives in `data/subtitles.db` and is built in two ways:
+
+- **New posts** are indexed automatically as they are published (the bot
+  receives every channel post because it is an admin there).
+- **Old posts** are backfilled by an admin: open the channel, select the old
+  posts, forward them to the bot's private chat. The bot indexes them quietly
+  and replies with a progress count every 25 forwards. The forward keeps the
+  original channel + message id, which is what the 📢 button needs.
+  `/subs` in the bot's PM shows how many posts/files are indexed.
+
+When she cannot find it, she says so honestly (or asks which episode if none
+was named). She never promises a subtitle that is not in the index.
+
 ### When the model returns nothing — or stops mid-sentence
 
 Gemini sometimes answers **HTTP 200 with no text**, or cuts the reply off
@@ -473,6 +501,7 @@ that is genuinely always-on.
 | `/models` | *(admin)* model fallback chain |
 | `/welcome` | *(admin)* preview the welcome message |
 | `/stickers` | *(admin)* sticker pack status |
+| `/subs` | *(admin, PM)* subtitle index status + backfill hint |
 | `/set_prefix` | *(admin, PM)* prefix for renamed subtitle files |
 | `/del_prefix` | *(admin, PM)* remove the prefix |
 | `/rename` | *(admin, PM)* rename a subtitle file you sent or replied to |
@@ -576,6 +605,7 @@ needed, 15 scenarios, all should pass.
 | `GEMINI_THINKING` | `low` | `off` = fastest/cheapest, `default` = let Google decide |
 | `GEMINI_MAX_OUTPUT_TOKENS` | `1024` | reply cap; thinking shares this budget, so do not go tiny |
 | `SITE_URL` | `https://anilanka.netlify.app` | the site she helps with |
+| `SUBTITLE_CHAT_ID` | `-1005698953558` | private subtitle channel; `0` disables subtitle search |
 | `CHANNEL_URL` | `https://t.me/AniLankaMain` | update channel |
 | `COMMUNITY` | `AniLanka Community` | shown in `/start` and welcomes |
 | `WELCOME_ENABLED` | `true` | greet new group members |
@@ -612,6 +642,7 @@ gemini.py     API client, key rotation, model fallback, error classification
 persona.py    Natsuki's character + Sinhala language rules
 anilanka.py   site knowledge, branding, welcome message templates
 catalog.py    live lookup of the site catalogue (is this anime on AniLanka?)
+subtitles.py  subtitle channel index + search (finds subtitle files on request)
 renamer.py    PM subtitle file tools: rename, prefix, thumbnail (no AI)
 stickers.py   sticker pack loading, emoji->sticker lookup, tag parsing
 memory.py     SQLite conversation history
@@ -623,6 +654,7 @@ test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
+test_subtitles.py subtitle channel index + search + send tests
 test_renamer.py subtitle rename tools tests (names, prefix, thumbnail, commands)
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
@@ -640,6 +672,7 @@ python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
 python test_catalog.py      :: site lookup logic, no keys or network needed
+python test_subtitles.py    :: subtitle channel index + search, no keys or network needed
 python test_renamer.py      :: subtitle rename tools, no keys or network needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies

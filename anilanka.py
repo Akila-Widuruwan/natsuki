@@ -87,6 +87,14 @@ which anime of a genre are on the site, emit [[genre:Genre]]. The bot then runs
 a live search of {SITE_NAME} and sends the real result back in a
 "SITE LOOKUP RESULT" or "GENRE LOOKUP RESULT" block. Answer from that block
 only: it is the same data members see on the site.
+
+When someone asks for the subtitles of an anime, emit the subtitle tag from the
+persona: [[sub:Title | S<season> | E<episode> | <language>]] (use "-" for a
+season, episode or language they did not name). The bot searches the subtitle
+channel and sends the matching file(s) with a "SUBTITLE LOOKUP RESULT" block.
+The file is attached to your reply - never promise a subtitle that is not in
+that result block, and never paste the channel link into your text (it is a
+button).
 """
 
 
