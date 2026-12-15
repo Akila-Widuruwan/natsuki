@@ -473,6 +473,51 @@ that is genuinely always-on.
 | `/models` | *(admin)* model fallback chain |
 | `/welcome` | *(admin)* preview the welcome message |
 | `/stickers` | *(admin)* sticker pack status |
+| `/set_prefix` | *(admin, PM)* prefix for renamed subtitle files |
+| `/del_prefix` | *(admin, PM)* remove the prefix |
+| `/rename` | *(admin, PM)* rename a subtitle file you sent or replied to |
+| `/set_thumb` | *(admin, PM)* photo to use as the thumbnail of renamed files |
+| `/del_thumb` | *(admin, PM)* remove the custom thumbnail |
+
+---
+
+## Subtitle file tools (PM, admin only)
+
+A small utility for the admins: rename subtitle files without leaving
+Telegram. It uses **no AI and no Gemini quota** — pure download, rename,
+upload.
+
+1. Send the subtitle file to the bot in a private chat (or forward it).
+2. Reply to that file with `/rename New Name` — or send the file with the
+   caption `/rename New Name` instead of replying.
+3. The bot sends the file back with the new filename.
+
+| Command | What it does |
+|---|---|
+| `/set_prefix AniLanka` | every renamed file starts with this prefix |
+| `/del_prefix` | stop adding the prefix |
+| `/rename New Name` | rename the replied file (or the last file you sent) |
+| `/set_thumb` | reply to a photo (or send it, then `/set_thumb`) to use it as the file thumbnail |
+| `/del_thumb` | go back to Telegram's default document icon |
+
+Details:
+
+- Only subtitle files are accepted: `.srt .vtt .ass .ssa .sub .idx .sbv .lrc
+  .ttml .dfxp .txt`. Anything else is refused before downloading.
+- Files up to **10 MB** (Telegram's bot download limit is 20 MB).
+- The original extension is kept unless you type one yourself
+  (`/rename Solo Leveling S01E01` on a `.vtt` gives `…S01E01.vtt`).
+- The prefix gets a space after it automatically unless it ends with `_`, `-`
+  or `.`: prefix `AniLanka` + `Solo Leveling S01E01` →
+  `AniLanka Solo Leveling S01E01.srt`; prefix `AL_` → `AL_Solo Leveling
+  S01E01.srt`. It is never added twice.
+- The thumbnail is resized to at most 320 px and recompressed as a JPEG under
+  200 KB (Telegram's limit for document thumbnails). Pillow does the resizing;
+  without Pillow only an already-small JPEG is accepted.
+- The prefix and thumbnail are stored in `data/renamer.json` and
+  `data/thumb.jpg` and survive restarts.
+- Works only in a private chat with an admin; in a group the commands are
+  ignored. Documents and photos are never sent to Gemini.
 
 ---
 
@@ -560,6 +605,7 @@ gemini.py     API client, key rotation, model fallback, error classification
 persona.py    Natsuki's character + Sinhala language rules
 anilanka.py   site knowledge, branding, welcome message templates
 catalog.py    live lookup of the site catalogue (is this anime on AniLanka?)
+renamer.py    PM subtitle file tools: rename, prefix, thumbnail (no AI)
 stickers.py   sticker pack loading, emoji->sticker lookup, tag parsing
 memory.py     SQLite conversation history
 config.py     .env loading and validation
@@ -570,6 +616,7 @@ test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
+test_renamer.py subtitle rename tools tests (names, prefix, thumbnail, commands)
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -586,6 +633,7 @@ python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
 python test_catalog.py      :: site lookup logic, no keys or network needed
+python test_renamer.py      :: subtitle rename tools, no keys or network needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing

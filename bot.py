@@ -11,6 +11,7 @@ import asyncio
 import functools
 import hashlib
 import html
+import io
 import logging
 import os
 import random
@@ -24,6 +25,7 @@ from aiohttp import web
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     LinkPreviewOptions,
     Update,
 )
@@ -41,6 +43,7 @@ import anilanka as site_info
 import catalog
 import config
 import persona
+import renamer
 import stickers
 import webserver
 from gemini import (
@@ -92,6 +95,12 @@ gemini = GeminiClient(pool, config.MODELS)
 _user_last: dict[int, float] = {}
 _chat_last: dict[int, float] = {}
 _sticker_last: dict[int, float] = {}
+
+# PM file tools (subtitle renaming): the last document / photo each admin sent
+# to the bot in private chat. Deliberately in-memory only - they are just a
+# convenience for "/rename" and "/set_thumb" when you do not reply to the file.
+_last_doc: dict[int, dict] = {}
+_last_photo: dict[int, str] = {}
 
 # Trigger names, split by script.
 _ASCII_TRIGGERS = [w for w in config.TRIGGER_WORDS if w.isascii()]
@@ -970,6 +979,13 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/models - model chain එක",
             "/welcome - welcome message එක preview කරන්න",
             "/stickers - sticker pack එකේ තත්ත්වය",
+            "",
+            "*File tools (PM only)*",
+            "`/set_prefix <text>` - prefix for renamed subtitle files",
+            "`/del_prefix` - remove the prefix",
+            "`/rename <new name>` - rename a subtitle file (reply to it)",
+            "`/set_thumb` - photo as thumbnail for renamed files (reply to it)",
+            "`/del_thumb` - remove the thumbnail",
         ]
     text = "\n".join(lines)
     try:
@@ -1022,6 +1038,298 @@ async def cmd_stickers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"sent: {memory.bump('stickers', 0)}\n\n"
         f"{emojis}",
     )
+
+
+# --------------------------------------------------------------------------
+# PM file tools - rename subtitle files, custom prefix and thumbnail.
+# Admin-only, private-chat-only, and deliberately free of any AI call.
+# --------------------------------------------------------------------------
+def _pm_admin(update: Update) -> bool:
+    chat = update.effective_chat
+    return bool(chat and chat.type == "private" and is_admin(update))
+
+
+def _human_size(n: int) -> str:
+    n = int(n or 0)
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _doc_info(document) -> dict:
+    return {
+        "file_id": document.file_id,
+        "file_name": document.file_name or "",
+        "file_size": document.file_size or 0,
+    }
+
+
+def _caption_command(text: str) -> tuple[str, str]:
+    """Split "/rename New Name" (or "/rename@bot New Name") into (cmd, rest)."""
+    text = (text or "").strip()
+    if not text.startswith("/"):
+        return "", ""
+    head, _, rest = text[1:].partition(" ")
+    return head.split("@", 1)[0].lower(), rest.strip()
+
+
+def _is_image_doc(doc) -> bool:
+    mime = (getattr(doc, "mime_type", "") or "").lower()
+    name = (getattr(doc, "file_name", "") or "").lower()
+    return mime.startswith("image/") or name.endswith(
+        (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+    )
+
+
+def _target_document(update: Update) -> dict | None:
+    """The document a /rename refers to: the replied one, else the last sent."""
+    msg = update.effective_message
+    reply = getattr(msg, "reply_to_message", None) if msg else None
+    if reply is not None and getattr(reply, "document", None) is not None:
+        return _doc_info(reply.document)
+    user = update.effective_user
+    if user is not None:
+        return _last_doc.get(user.id)
+    return None
+
+
+def _thumb_source(update: Update) -> str | None:
+    """The photo/image a /set_thumb refers to: replied one, else the last sent."""
+    msg = update.effective_message
+    reply = getattr(msg, "reply_to_message", None) if msg else None
+    if reply is not None:
+        if getattr(reply, "photo", None):
+            return reply.photo[-1].file_id
+        doc = getattr(reply, "document", None)
+        if doc is not None and _is_image_doc(doc):
+            return doc.file_id
+    user = update.effective_user
+    if user is not None:
+        return _last_photo.get(user.id)
+    return None
+
+
+async def _download_telegram_file(context: ContextTypes.DEFAULT_TYPE, file_id: str) -> bytes | None:
+    try:
+        tg_file = await context.bot.get_file(file_id)
+        return bytes(await tg_file.download_as_bytearray())
+    except Exception as exc:
+        log.warning("file download failed: %s", exc)
+        return None
+
+
+async def _do_rename(msg, context: ContextTypes.DEFAULT_TYPE, doc: dict, new_name: str) -> None:
+    original = doc.get("file_name") or ""
+    if not renamer.is_subtitle(original):
+        await msg.reply_text(
+            "That is not a subtitle file. Allowed types: "
+            + ", ".join(sorted(renamer.SUBTITLE_EXTS))
+        )
+        return
+
+    size = int(doc.get("file_size") or 0)
+    if size > renamer.MAX_BYTES:
+        await msg.reply_text(
+            f"Too big: {_human_size(size)}. Limit is {_human_size(renamer.MAX_BYTES)}."
+        )
+        return
+
+    try:
+        await msg.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+    except Exception:
+        pass
+
+    data = await _download_telegram_file(context, doc["file_id"])
+    if data is None:
+        await msg.reply_text("I could not download that file from Telegram. Send it again and retry.")
+        return
+    if not data:
+        await msg.reply_text("That file came back empty - nothing to rename.")
+        return
+    if len(data) > renamer.MAX_BYTES:
+        await msg.reply_text(
+            f"Too big: {_human_size(len(data))}. Limit is {_human_size(renamer.MAX_BYTES)}."
+        )
+        return
+
+    prefix = renamer.get_prefix()
+    final_name = renamer.build_filename(new_name, original, prefix)
+    thumb = renamer.get_thumb()
+    caption = f"📄 {final_name}"
+    if prefix:
+        caption += f"\nprefix: {prefix}"
+    caption += "\nthumbnail: custom" if thumb else "\nthumbnail: default"
+
+    kwargs: dict = {"caption": caption, "do_quote": True}
+    if thumb:
+        kwargs["thumbnail"] = InputFile(io.BytesIO(thumb), filename="thumb.jpg")
+    try:
+        await msg.reply_document(
+            document=InputFile(io.BytesIO(data), filename=final_name), **kwargs
+        )
+    except Exception as exc:
+        log.warning("rename upload failed: %s", exc)
+        await msg.reply_text("Telegram rejected the renamed file. Try a shorter or simpler name.")
+        return
+
+    log.info(
+        "renamed subtitle %r -> %r (%d bytes, prefix=%r, thumb=%s)",
+        original, final_name, len(data), prefix, bool(thumb),
+    )
+
+
+async def _do_set_thumb(msg, context: ContextTypes.DEFAULT_TYPE, file_id: str) -> None:
+    data = await _download_telegram_file(context, file_id)
+    if data is None:
+        await msg.reply_text("I could not download that image from Telegram. Send it again and retry.")
+        return
+    processed, err = renamer.set_thumb(data)
+    if processed is None:
+        await msg.reply_text(f"Could not use that image as a thumbnail: {err}")
+        return
+    log.info("document thumbnail set (%d bytes)", len(processed))
+    await msg.reply_text(
+        f"✅ Thumbnail set ({_human_size(len(processed))} JPEG). "
+        "Renamed files will use it. /del_thumb removes it."
+    )
+
+
+async def cmd_set_prefix(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin, PM: prefix prepended to every renamed subtitle file."""
+    if not _pm_admin(update):
+        return
+    msg = update.effective_message
+    raw = " ".join(context.args).strip() if context.args else ""
+    if not raw:
+        current = renamer.get_prefix()
+        await msg.reply_text(
+            "Usage: /set_prefix <text>\n"
+            f"Current prefix: {current or '(none)'}\n"
+            "Example: /set_prefix AniLanka"
+        )
+        return
+    prefix = renamer.set_prefix(raw)
+    if not prefix:
+        await msg.reply_text("That prefix has no usable characters. Try letters or numbers.")
+        return
+    sample = renamer.build_filename("Solo Leveling S01E01", "old.srt", prefix)
+    await msg.reply_text(f"✅ Prefix set: {prefix}\nExample: {sample}")
+
+
+async def cmd_del_prefix(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin, PM: remove the prefix."""
+    if not _pm_admin(update):
+        return
+    old = renamer.del_prefix()
+    if old:
+        await update.effective_message.reply_text(f"✅ Prefix removed (was: {old})")
+    else:
+        await update.effective_message.reply_text("No prefix is set.")
+
+
+async def cmd_rename(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin, PM: /rename New Name (reply to a subtitle file, or after sending one)."""
+    if not _pm_admin(update):
+        return
+    msg = update.effective_message
+    new_name = " ".join(context.args).strip() if context.args else ""
+    if not new_name:
+        await msg.reply_text(
+            "Usage: reply to a subtitle file with /rename New Name\n"
+            "Tip: you can also send the file with the caption /rename New Name"
+        )
+        return
+    doc = _target_document(update)
+    if doc is None:
+        await msg.reply_text(
+            "Send me a subtitle file first (or reply to one), then use /rename New Name."
+        )
+        return
+    await _do_rename(msg, context, doc, new_name)
+
+
+async def cmd_set_thumb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin, PM: use a photo / image as the thumbnail for renamed documents."""
+    if not _pm_admin(update):
+        return
+    msg = update.effective_message
+    file_id = _thumb_source(update)
+    if not file_id:
+        await msg.reply_text(
+            "Send a photo (or image file) and reply to it with /set_thumb.\n"
+            "It is resized to a 320 px JPEG, Telegram's limit for file thumbnails."
+        )
+        return
+    await _do_set_thumb(msg, context, file_id)
+
+
+async def cmd_del_thumb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin, PM: drop the custom thumbnail."""
+    if not _pm_admin(update):
+        return
+    removed = renamer.del_thumb()
+    if removed:
+        await update.effective_message.reply_text(
+            "✅ Thumbnail removed - renamed files use Telegram's default icon."
+        )
+    else:
+        await update.effective_message.reply_text("No thumbnail is set.")
+
+
+async def on_pm_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Remember subtitle files / photos sent to the bot in PM by an admin.
+
+    Never talks to Gemini: documents and photos are not passed to on_text, and
+    this handler only stores file ids and replies with a hint. Captions
+    "/rename New Name" and "/set_thumb" are handled inline because Telegram's
+    CommandHandler only fires on plain text messages.
+    """
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or chat.type != "private" or not is_admin(update):
+        return
+
+    if msg.document is not None:
+        doc = _doc_info(msg.document)
+        _last_doc[user.id] = doc
+        cmd, rest = _caption_command(msg.caption or "")
+        if cmd == "set_thumb" and _is_image_doc(msg.document):
+            await _do_set_thumb(msg, context, doc["file_id"])
+            return
+        if cmd == "rename":
+            if rest:
+                await _do_rename(msg, context, doc, rest)
+            else:
+                await msg.reply_text("Usage: send the file with caption /rename New Name")
+            return
+        if not renamer.is_subtitle(doc["file_name"]):
+            await msg.reply_text(
+                f"📄 {doc['file_name'] or 'file'} does not look like a subtitle file, "
+                "so /rename will refuse it.\nAllowed: "
+                + ", ".join(sorted(renamer.SUBTITLE_EXTS))
+            )
+            return
+        size = _human_size(doc["file_size"]) if doc["file_size"] else "size unknown"
+        await msg.reply_text(
+            f"📄 {doc['file_name']} ({size})\n"
+            "Reply /rename New Name to send it back renamed"
+            + (" (with your thumbnail)." if renamer.has_thumb() else ".")
+        )
+        return
+
+    if msg.photo:
+        _last_photo[user.id] = msg.photo[-1].file_id
+        cmd, _rest = _caption_command(msg.caption or "")
+        if cmd == "set_thumb":
+            await _do_set_thumb(msg, context, msg.photo[-1].file_id)
+            return
+        await msg.reply_text(
+            "🖼 Reply /set_thumb to use this photo as the thumbnail for renamed files."
+        )
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1230,9 +1538,18 @@ def build_app(webhook: bool = False) -> Application:
     app.add_handler(CommandHandler("welcome", _allowed_only(cmd_welcome)))
     app.add_handler(CommandHandler("sticker", _allowed_only(cmd_sticker)))
     app.add_handler(CommandHandler("stickers", _allowed_only(cmd_stickers)))
+    app.add_handler(CommandHandler("set_prefix", _allowed_only(cmd_set_prefix)))
+    app.add_handler(CommandHandler("del_prefix", _allowed_only(cmd_del_prefix)))
+    app.add_handler(CommandHandler("rename", _allowed_only(cmd_rename)))
+    app.add_handler(CommandHandler("set_thumb", _allowed_only(cmd_set_thumb)))
+    app.add_handler(CommandHandler("del_thumb", _allowed_only(cmd_del_thumb)))
     # Someone joining the group (or the bot itself being added). Not wrapped:
     # it needs to see a wrong-group add so it can decline politely.
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
+    # Subtitle files / photos sent to the bot in PM (file tools, no AI).
+    app.add_handler(
+        MessageHandler(filters.Document.ALL | filters.PHOTO, _allowed_only(on_pm_media))
+    )
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, _allowed_only(on_text))
     )
