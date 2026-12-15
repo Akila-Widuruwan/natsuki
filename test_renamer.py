@@ -236,6 +236,17 @@ def test_build_filename() -> None:
           "Solo Leveling S01E01.srt")
     check("empty new name falls back",
           renamer.build_filename("", "old.srt"), "subtitle.srt")
+    check("zip keeps its extension",
+          renamer.build_filename("Solo Leveling S01 Pack", "old.zip"),
+          "Solo Leveling S01 Pack.zip")
+    check("typed zip extension not doubled",
+          renamer.build_filename("Solo Leveling S01 Pack.zip", "old.zip"),
+          "Solo Leveling S01 Pack.zip")
+    check("zip with prefix",
+          renamer.build_filename("Solo Leveling S01 Pack", "old.zip", "AniLanka"),
+          "AniLanka Solo Leveling S01 Pack.zip")
+    check("dots in zip name stay",
+          renamer.build_filename("S01.E01.Pack", "old.zip"), "S01.E01.Pack.zip")
     long_sinhala = renamer.build_filename("සිංහල " * 40, "old.srt", "AniLanka")
     check("sinhala byte limit respected",
           len(long_sinhala.encode("utf-8")) <= renamer.MAX_FILENAME_BYTES, True)
@@ -243,11 +254,15 @@ def test_build_filename() -> None:
 
 
 def test_is_subtitle() -> None:
-    print("\nis_subtitle")
+    print("\nis_subtitle / is_allowed")
     for name in ("a.srt", "a.vtt", "a.ASS", "a.ssa", "a.sub", "a.idx", "a.txt"):
         check(f"{name} accepted", renamer.is_subtitle(name), True)
-    for name in ("movie.mp4", "archive.zip", "image.png", "", None):
-        check(f"{name!r} rejected", renamer.is_subtitle(name), False)
+        check(f"{name} allowed", renamer.is_allowed(name), True)
+    for name in ("pack.zip", "pack.RAR", "pack.7z"):
+        check(f"{name} allowed as archive", renamer.is_allowed(name), True)
+        check(f"{name} is not a bare subtitle", renamer.is_subtitle(name), False)
+    for name in ("movie.mp4", "archive.tar", "image.png", "", None):
+        check(f"{name!r} rejected", renamer.is_allowed(name), False)
 
 
 def test_thumb_processing() -> None:
@@ -400,6 +415,21 @@ def test_media_and_rename() -> None:
         check("caption rename filename",
               cmsg.docs[0]["document"].filename, "AniLanka Solo Leveling S01E04.srt")
 
+        # 4b. a zipped subtitle pack is renamed like any other file
+        zmsg = FakeMessage(chat)
+        zmsg.document = FakeDoc("z1", "old.zip", 1000, mime_type="application/zip")
+        asyncio.run(bot.on_pm_media(FakeUpdate(zmsg), FakeContext()))
+        check("zip hint does not refuse", "does not support" in zmsg.texts[0], False)
+        check("zip hint mentions /rename", "/rename" in zmsg.texts[0], True)
+        zr = FakeMessage(chat)
+        zr.reply_to_message = FakeMessage(chat)
+        zr.reply_to_message.document = FakeDoc("z1", "old.zip", 1000, mime_type="application/zip")
+        asyncio.run(bot.cmd_rename(FakeUpdate(zr), FakeContext(["Solo", "Leveling", "S01", "Pack"],
+                                                              files={"z1": b"PK\x03\x04fakezip"})))
+        check("zip renamed", len(zr.docs), 1)
+        check("zip filename has prefix + .zip",
+              zr.docs[0]["document"].filename, "AniLanka Solo Leveling S01 Pack.zip")
+
         # 5. guards
         big = FakeMessage(chat)
         big.reply_to_message = FakeMessage(chat)
@@ -413,7 +443,7 @@ def test_media_and_rename() -> None:
         not_sub.reply_to_message.document = FakeDoc("d5", "movie.mp4", 100)
         asyncio.run(bot.cmd_rename(FakeUpdate(not_sub), FakeContext(["New"])))
         check("non-subtitle refused", not_sub.docs, [])
-        check("non-subtitle explained", "not a subtitle" in not_sub.texts[0], True)
+        check("non-subtitle explained", "Unsupported file type" in not_sub.texts[0], True)
 
         noname = FakeMessage(chat)
         asyncio.run(bot.cmd_rename(FakeUpdate(noname), FakeContext([])))

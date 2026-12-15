@@ -167,7 +167,7 @@ BOT_NAME_SI = (os.getenv("BOT_NAME_SI") or "නෙතුකි").strip()
 # Bumped when behaviour changes, so /ping can tell you which copy is running.
 # Useful when the same bot lives on a PC and a host and you are not sure which
 # one answered.
-BOT_VERSION = "1.11"
+BOT_VERSION = "1.12"
 
 # Greet people who join a group.
 WELCOME_ENABLED = (os.getenv("WELCOME_ENABLED") or "true").strip().lower() not in {

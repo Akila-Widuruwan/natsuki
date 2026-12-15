@@ -502,8 +502,9 @@ upload.
 
 Details:
 
-- Only subtitle files are accepted: `.srt .vtt .ass .ssa .sub .idx .sbv .lrc
-  .ttml .dfxp .txt`. Anything else is refused before downloading.
+- Only subtitle files and zipped packs are accepted: `.srt .vtt .ass .ssa .sub
+  .idx .sbv .lrc .ttml .dfxp .txt` plus `.zip .rar .7z`. Anything else is
+  refused before downloading.
 - Files up to **10 MB** (Telegram's bot download limit is 20 MB).
 - The original extension is kept unless you type one yourself
   (`/rename Solo Leveling S01E01` on a `.vtt` gives `…S01E01.vtt`).

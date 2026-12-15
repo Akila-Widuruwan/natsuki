@@ -1122,10 +1122,10 @@ async def _download_telegram_file(context: ContextTypes.DEFAULT_TYPE, file_id: s
 
 async def _do_rename(msg, context: ContextTypes.DEFAULT_TYPE, doc: dict, new_name: str) -> None:
     original = doc.get("file_name") or ""
-    if not renamer.is_subtitle(original):
+    if not renamer.is_allowed(original):
         await msg.reply_text(
-            "That is not a subtitle file. Allowed types: "
-            + ", ".join(sorted(renamer.SUBTITLE_EXTS))
+            "Unsupported file type. Allowed: "
+            + ", ".join(sorted(renamer.ALLOWED_EXTS))
         )
         return
 
@@ -1306,11 +1306,10 @@ async def on_pm_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             else:
                 await msg.reply_text("Usage: send the file with caption /rename New Name")
             return
-        if not renamer.is_subtitle(doc["file_name"]):
+        if not renamer.is_allowed(doc["file_name"]):
             await msg.reply_text(
-                f"📄 {doc['file_name'] or 'file'} does not look like a subtitle file, "
-                "so /rename will refuse it.\nAllowed: "
-                + ", ".join(sorted(renamer.SUBTITLE_EXTS))
+                f"📄 {doc['file_name'] or 'file'} - /rename does not support this file type.\n"
+                "Allowed: " + ", ".join(sorted(renamer.ALLOWED_EXTS))
             )
             return
         size = _human_size(doc["file_size"]) if doc["file_size"] else "size unknown"

@@ -42,6 +42,12 @@ SUBTITLE_EXTS = {
     ".sbv", ".lrc", ".ttml", ".dfxp", ".txt",
 }
 
+# Zipped subtitle packs are renamed just as often as bare files.
+ARCHIVE_EXTS = {".zip", ".rar", ".7z"}
+
+# Everything /rename accepts.
+ALLOWED_EXTS = SUBTITLE_EXTS | ARCHIVE_EXTS
+
 SETTINGS_PATH = config.DATA_DIR / "renamer.json"
 THUMB_PATH = config.DATA_DIR / "thumb.jpg"
 
@@ -84,6 +90,11 @@ def is_subtitle(filename: str | None) -> bool:
     return Path(filename or "").suffix.lower() in SUBTITLE_EXTS
 
 
+def is_allowed(filename: str | None) -> bool:
+    """Subtitle files and zipped subtitle packs are both accepted by /rename."""
+    return Path(filename or "").suffix.lower() in ALLOWED_EXTS
+
+
 def _limit_bytes(name: str, limit: int, ext: str) -> str:
     """Keep the whole filename inside Telegram's byte budget (Sinhala is 3 bytes/char)."""
     if len(name.encode("utf-8")) <= limit:
@@ -106,7 +117,7 @@ def build_filename(new_name: str, original_name: str, prefix: str = "") -> str:
     original_ext = Path(original_name or "").suffix.lower()
     cleaned = clean_name(new_name)
     stem, typed_ext = os.path.splitext(cleaned)
-    if typed_ext.lower() in SUBTITLE_EXTS:
+    if typed_ext.lower() in ALLOWED_EXTS:
         base = clean_name(stem)
         final_ext = typed_ext.lower()
     else:
