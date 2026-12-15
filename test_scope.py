@@ -148,6 +148,9 @@ def test_no_handler_left_unwrapped() -> None:
     check("only /id and on_new_members are open", sorted(open_handlers),
           sorted(["/id", "on_new_members"]))
     check("all other handlers are wrapped", len(wrapped_handlers) >= 12, True)
+    commands = {cmd for h in handlers for cmd in (getattr(h, "commands", None) or ())}
+    gone = {"set_prefix", "del_prefix", "rename", "set_thumb", "del_thumb"}
+    check("rename tools are not registered", sorted(commands & gone), [])
     print(f"         wrapped: {', '.join(wrapped_handlers)}")
     print(f"         open   : {', '.join(open_handlers) or '(none)'}")
 

@@ -541,58 +541,6 @@ that is genuinely always-on.
 | `/welcome` | *(admin)* preview the welcome message |
 | `/stickers` | *(admin)* sticker pack status |
 | `/subs` | *(admin, PM)* subtitle index status + backfill hint |
-| `/set_prefix` | *(admin, PM)* prefix for renamed subtitle files |
-| `/del_prefix` | *(admin, PM)* remove the prefix |
-| `/rename` | *(admin, PM)* rename a subtitle file you sent or replied to |
-| `/set_thumb` | *(admin, PM)* photo to use as the thumbnail of renamed files |
-| `/del_thumb` | *(admin, PM)* remove the custom thumbnail |
-
----
-
-## Subtitle file tools (PM, admin only)
-
-A small utility for the admins: rename subtitle files without leaving
-Telegram. It uses **no AI and no Gemini quota** — pure download, rename,
-upload.
-
-1. Send the subtitle file to the bot in a private chat (or forward it).
-2. Reply to that file with `/rename New Name` — or send the file with the
-   caption `/rename New Name` instead of replying.
-3. The bot sends the file back with the new filename.
-
-| Command | What it does |
-|---|---|
-| `/set_prefix AniLanka` | every renamed file starts with this prefix |
-| `/del_prefix` | stop adding the prefix |
-| `/rename New Name` | rename the replied file (or the last file you sent) |
-| `/set_thumb` | reply to a photo (or send it, then `/set_thumb`) to use it as the file thumbnail |
-| `/del_thumb` | go back to Telegram's default document icon |
-
-Details:
-
-- Only subtitle files and zipped packs are accepted: `.srt .vtt .ass .ssa .sub
-  .idx .sbv .lrc .ttml .dfxp .txt` plus `.zip .rar .7z`. Anything else is
-  refused before downloading.
-- Files up to **10 MB** (Telegram's bot download limit is 20 MB).
-- The original extension is kept unless you type one yourself
-  (`/rename Solo Leveling S01E01` on a `.vtt` gives `…S01E01.vtt`).
-- The prefix gets a space after it automatically unless it ends with `_`, `-`
-  or `.`: prefix `AniLanka` + `Solo Leveling S01E01` →
-  `AniLanka Solo Leveling S01E01.srt`; prefix `AL_` → `AL_Solo Leveling
-  S01E01.srt`. It is never added twice.
-- The thumbnail is resized to at most 320 px and recompressed as a JPEG under
-  200 KB (Telegram's limit for document thumbnails). Pillow does the resizing;
-  without Pillow only an already-small JPEG is accepted.
-- The prefix and thumbnail are stored in `data/renamer.json` and
-  `data/thumb.jpg` and survive restarts.
-- The caption under a renamed file says `thumbnail: custom` or `thumbnail:
-  default`. If it says default after you ran `/set_thumb`, the instance that
-  renamed the file does not have the thumbnail — usually because two copies
-  of the bot are running (e.g. your PC and the server) and only one of them
-  received `/set_thumb`. Run one instance only, or set the thumbnail again on
-  the copy that is actually answering.
-- Works only in a private chat with an admin; in a group the commands are
-  ignored. Documents and photos are never sent to Gemini.
 
 ---
 
@@ -682,7 +630,6 @@ persona.py    Natsuki's character + Sinhala language rules
 anilanka.py   site knowledge, branding, welcome message templates
 catalog.py    live lookup of the site catalogue (is this anime on AniLanka?)
 subtitles.py  subtitle channel index + search (finds subtitle files on request)
-renamer.py    PM subtitle file tools: rename, prefix, thumbnail (no AI)
 stickers.py   sticker pack loading, emoji->sticker lookup, tag parsing
 memory.py     SQLite conversation history
 config.py     .env loading and validation
@@ -694,7 +641,6 @@ test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
 test_subtitles.py subtitle channel index + search + send tests
-test_renamer.py subtitle rename tools tests (names, prefix, thumbnail, commands)
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -712,7 +658,6 @@ python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
 python test_catalog.py      :: site lookup logic, no keys or network needed
 python test_subtitles.py    :: subtitle channel index + search, no keys or network needed
-python test_renamer.py      :: subtitle rename tools, no keys or network needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing
@@ -759,10 +704,9 @@ traceback, but the fix is operational: run **one** instance.
   `run.bat`). Check with `tasklist | findstr python` — nothing should be listed.
 - Want to test on your PC? Stop the server app first, or make a second test bot
   with @BotFather and put its token in the PC's `.env`.
-- Remember `data/` is per machine: the subtitle index (`data/subtitles.db`),
-  chat memory (`data/natsuki.db`), rename prefix and thumbnail
-  (`data/renamer.json`, `data/thumb.jpg`) do not move between PC and server.
-  Backfill subtitles / set the thumbnail on the instance that actually answers.
+- Remember `data/` is per machine: the subtitle index (`data/subtitles.db`)
+  and chat memory (`data/natsuki.db`) do not move between PC and server.
+  Backfill subtitles on the instance that actually answers.
 
 **Render deploy fails, or the service starts then goes unhealthy**
 The health check is `/health`. If that 404s or errors, Render marks the deploy

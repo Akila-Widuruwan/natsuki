@@ -549,7 +549,7 @@ def test_pm_forward_backfill() -> None:
         check("original message id kept",
               subtitles.resolve("Solo Leveling | S1 | E9")["files"][0]["message_id"], 900)
         check("progress reply sent", "Indexing subtitle posts" in msg.texts[0], True)
-        check("not treated as a rename file", bot._last_doc.get(ADMIN), None)
+        check("only the progress reply was sent", len(msg.texts), 1)
 
         # a forward from some other channel is not indexed as a subtitle
         msg2 = FakeMessage(chat)
@@ -557,6 +557,14 @@ def test_pm_forward_backfill() -> None:
         msg2.forward_origin = FakeOrigin(-1007777777777, 5)
         asyncio.run(bot.on_pm_media(FakeUpdate(msg2, chat), FakeContext()))
         check("other channel forward not indexed", subtitles.stats()["count"], 1)
+
+        # a plain document sent in PM (not a channel forward) is ignored: the
+        # old rename tools are gone, so nothing answers PM files any more.
+        msg3 = FakeMessage(chat)
+        msg3.document = FakeDoc("F902", "plain.srt")
+        asyncio.run(bot.on_pm_media(FakeUpdate(msg3, chat), FakeContext()))
+        check("plain PM document gets no reply", msg3.texts, [])
+        check("plain PM document not indexed", subtitles.stats()["count"], 1)
 
 
 def test_subs_command() -> None:
