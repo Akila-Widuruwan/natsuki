@@ -517,6 +517,12 @@ Details:
   without Pillow only an already-small JPEG is accepted.
 - The prefix and thumbnail are stored in `data/renamer.json` and
   `data/thumb.jpg` and survive restarts.
+- The caption under a renamed file says `thumbnail: custom` or `thumbnail:
+  default`. If it says default after you ran `/set_thumb`, the instance that
+  renamed the file does not have the thumbnail — usually because two copies
+  of the bot are running (e.g. your PC and the server) and only one of them
+  received `/set_thumb`. Run one instance only, or set the thumbnail again on
+  the copy that is actually answering.
 - Works only in a private chat with an admin; in a group the commands are
   ignored. Documents and photos are never sent to Gemini.
 

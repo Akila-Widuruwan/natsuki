@@ -1160,13 +1160,13 @@ async def _do_rename(msg, context: ContextTypes.DEFAULT_TYPE, doc: dict, new_nam
     caption = f"📄 {final_name}"
     if prefix:
         caption += f"\nprefix: {prefix}"
-    caption += "\nthumbnail: custom" if thumb else "\nthumbnail: default"
+    caption += "\nthumbnail: custom" if thumb else "\nthumbnail: default (use /set_thumb to add one)"
 
     kwargs: dict = {"caption": caption, "do_quote": True}
     if thumb:
         kwargs["thumbnail"] = InputFile(io.BytesIO(thumb), filename="thumb.jpg")
     try:
-        await msg.reply_document(
+        sent = await msg.reply_document(
             document=InputFile(io.BytesIO(data), filename=final_name), **kwargs
         )
     except Exception as exc:
@@ -1174,6 +1174,9 @@ async def _do_rename(msg, context: ContextTypes.DEFAULT_TYPE, doc: dict, new_nam
         await msg.reply_text("Telegram rejected the renamed file. Try a shorter or simpler name.")
         return
 
+    sent_doc = getattr(sent, "document", None)
+    if thumb and sent_doc is not None and getattr(sent_doc, "thumbnail", None) is None:
+        log.warning("thumbnail was uploaded but Telegram returned none for %r", final_name)
     log.info(
         "renamed subtitle %r -> %r (%d bytes, prefix=%r, thumb=%s)",
         original, final_name, len(data), prefix, bool(thumb),
