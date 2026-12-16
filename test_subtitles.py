@@ -7,7 +7,8 @@ No network and no AI: the channel index is a temp SQLite file, and the bot
 integration test fakes gemini.generate. Covers the tag parser, filename/caption
 marker parsing, album caption propagation, single/batch/album search, every
 "not found" reason, prompt/fallback/buttons, channel-post indexing, PM
-forward backfill, /subs, and the full _answer flow sending a document.
+forward backfill, /subs, /scan (channel re-scan via forward probing), and the
+full _answer flow sending a document.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import tempfile
 from pathlib import Path
+
+from telegram.error import BadRequest, RetryAfter
 
 import bot
 import catalog
@@ -61,15 +64,20 @@ class TempIndex:
     def __enter__(self):
         self._tmp = tempfile.TemporaryDirectory()
         self._old = subtitles.DB_PATH
+        self._old_username = config.SUBTITLE_CHAT_USERNAME
         subtitles.close()
         subtitles.DB_PATH = Path(self._tmp.name) / "subs.db"
+        config.SUBTITLE_CHAT_USERNAME = "AniLankaSub"
         bot._backfill_seen.clear()
+        bot._scan_running = False
         return self
 
     def __exit__(self, *_exc):
         subtitles.close()
         subtitles.DB_PATH = self._old
+        config.SUBTITLE_CHAT_USERNAME = self._old_username
         bot._backfill_seen.clear()
+        bot._scan_running = False
         self._tmp.cleanup()
         return False
 
@@ -222,13 +230,16 @@ def test_parse_markers() -> None:
 
 def test_post_link() -> None:
     print("\npost links")
-    check("private channel link", subtitles.post_link(123, SUB_CHAT),
-          "https://t.me/c/5698953558/123")
-    check("group link", subtitles.post_link(9, MAIN_GROUP),
-          "https://t.me/c/4345825954/9")
-    with Patch(SUBTITLE_CHAT_ID=SUB_CHAT):
+    with Patch(SUBTITLE_CHAT_ID=SUB_CHAT, SUBTITLE_CHAT_USERNAME="AniLankaSub"):
+        check("public channel link", subtitles.post_link(123, SUB_CHAT),
+              "https://t.me/AniLankaSub/123")
         check("default chat used", subtitles.post_link(55),
-              "https://t.me/c/5698953558/55")
+              "https://t.me/AniLankaSub/55")
+        check("other chat falls back to c/ form", subtitles.post_link(9, MAIN_GROUP),
+              "https://t.me/c/4345825954/9")
+    with Patch(SUBTITLE_CHAT_ID=SUB_CHAT, SUBTITLE_CHAT_USERNAME=""):
+        check("private channel link without username", subtitles.post_link(123, SUB_CHAT),
+              "https://t.me/c/5698953558/123")
 
 
 def test_tag_parsing() -> None:
@@ -291,7 +302,7 @@ def test_resolve_single() -> None:
         check("picked S01E03", r["files"][0]["file_name"], "Solo Leveling S01E03.srt")
         check("picked file id", r["files"][0]["file_id"], "FILE101")
         check("channel link points at the post", r["link"],
-              "https://t.me/c/5698953558/101")
+              "https://t.me/AniLankaSub/101")
         check("only one file", len(r["files"]), 1)
 
         r = subtitles.resolve("Solo Leveling | S2 | E3 | Sinhala")
@@ -344,7 +355,7 @@ def test_resolve_batch_and_album() -> None:
         check("only the matching file is sent", len(r["files"]), 1)
         check("matching album file", r["files"][0]["file_name"], "Frieren S01E03.srt")
         check("link points at that file's message", r["link"],
-              "https://t.me/c/5698953558/403")
+              "https://t.me/AniLankaSub/403")
 
         r = subtitles.resolve("Frieren | - | - | -")
         check("album counts as a batch", r["reason"], "ok")
@@ -391,7 +402,7 @@ def test_prompt_fallback_buttons() -> None:
         check("fallback is sinhala", "subtitle" in cap, True)
         btns = subtitles.buttons_for(ok)
         check("ok has channel button", btns[0][0][0], "📢 Channel post")
-        check("button is the post link", btns[0][0][1], "https://t.me/c/5698953558/101")
+        check("button is the post link", btns[0][0][1], "https://t.me/AniLankaSub/101")
 
         nf = subtitles.resolve("Solo Leveling | S1 | E9 | Sinhala")
         check("not_found prompt", "NOT FOUND" in subtitles.prompt_block(nf), True)
@@ -578,11 +589,257 @@ def test_subs_command() -> None:
         check("shows channel", str(SUB_CHAT) in text, True)
         check("shows file count", "files: 1" in text, True)
         check("explains backfill", "forward" in text.lower(), True)
+        check("mentions /scan", "/scan" in text, True)
+
+        subtitles.set_cursor(7)
+        msg2 = FakeMessage(FakeChat(ADMIN, "private"))
+        asyncio.run(bot.cmd_subs(FakeUpdate(msg2), FakeContext()))
+        check("shows scan cursor", "scan cursor: #7" in msg2.texts[0], True)
 
         # ignored in a group
         gmsg = FakeMessage(FakeChat(MAIN_GROUP, "supergroup"))
         asyncio.run(bot.cmd_subs(FakeUpdate(gmsg, gmsg.chat), FakeContext()))
         check("ignored in group", gmsg.texts, [])
+
+
+# --------------------------------------------------------------------------
+# /scan - re-reading the channel after downtime
+# --------------------------------------------------------------------------
+class FakeSent:
+    """The message Telegram returns for a forwardMessage call."""
+
+    def __init__(self, message_id: int, entry: dict) -> None:
+        self.message_id = message_id
+        self.document = entry.get("document")
+        self.caption = entry.get("caption")
+        self.date = entry.get("date")
+        self.forward_origin = FakeOrigin(SUB_CHAT, entry.get("origin_id", 0))
+
+
+class FakeBot:
+    """
+    Stands in for context.bot: a fake channel keyed by message id.
+
+    forward_message() mirrors Telegram: missing ids raise
+    BadRequest("Message to forward not found"); existing posts come back with
+    the document / caption / date.
+    """
+
+    def __init__(self, channel: dict[int, dict], fail_once: dict[int, Exception] | None = None) -> None:
+        self.channel = channel
+        self.fail_once = dict(fail_once or {})
+        self.forwards: list[int] = []
+        self.deleted: list[int] = []
+        self._next = 5000
+
+    async def forward_message(self, chat_id=None, from_chat_id=None, message_id=None, **_kwargs):
+        self.forwards.append(message_id)
+        if message_id in self.fail_once:
+            raise self.fail_once.pop(message_id)
+        entry = self.channel.get(message_id)
+        if entry is None:
+            raise BadRequest("Message to forward not found")
+        self._next += 1
+        return FakeSent(self._next, entry)
+
+    async def delete_message(self, chat_id=None, message_id=None):
+        self.deleted.append(message_id)
+        return True
+
+
+class NoPause:
+    """Make the scan's between-request sleep a no-op."""
+
+    def __enter__(self):
+        self._old = bot._pause
+
+        async def _noop(_seconds: float) -> None:
+            return None
+
+        bot._pause = _noop
+        return self
+
+    def __exit__(self, *_exc):
+        bot._pause = self._old
+        return False
+
+
+def _doc_entry(name: str, caption: str = "", date: int = 1000, file_id: str | None = None) -> dict:
+    return {
+        "document": FakeDoc(file_id or f"F-{name}", name),
+        "caption": caption,
+        "date": date,
+    }
+
+
+def test_cursor_and_ids() -> None:
+    print("\ncursor + message id helpers")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT):
+        check("fresh cursor is 0", subtitles.get_cursor(), 0)
+        add(5, "A S01E01.srt")
+        add(9, "A S01E02.srt")
+        check("message_ids lists the index", subtitles.message_ids(), {5, 9})
+        subtitles.set_cursor(9)
+        check("cursor round-trips", subtitles.get_cursor(), 9)
+        subtitles.set_cursor(3)
+        check("cursor can move back", subtitles.get_cursor(), 3)
+        subtitles.clear()
+        check("clear resets the cursor", subtitles.get_cursor(), 0)
+
+
+def test_scan_channel() -> None:
+    print("\n_scan_channel: forward probing + album rebuild")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        channel = {
+            2: {"document": None, "caption": "welcome post", "date": 90},
+            3: _doc_entry("86 Eighty-Six Part 2 Sinhala.zip", "@AniLankaMain", 100),
+            5: _doc_entry("Attack On Titan S01 Sinhala.zip", "Attack on Titan Series ✅", 200),
+            6: _doc_entry("Attack On Titan S02 Sinhala.zip", "", 201),
+            7: _doc_entry("Attack On Titan S03 Sinhala.zip", "", 202),
+        }
+        api = FakeBot(channel)
+        res = asyncio.run(bot._scan_channel(api, ADMIN, None, 1))
+
+        check("4 files indexed", res["new_files"], 4)
+        check("2 posts (one single + one album)", res["new_posts"], 2)
+        check("no error", res["error"], "")
+        check("cursor at last real post", subtitles.get_cursor(), 7)
+        check("text post forwarded but not indexed", 2 in api.forwards, True)
+        check("indexed docs", subtitles.message_ids(), {3, 5, 6, 7})
+        check("every forwarded message deleted", len(api.deleted), 5)
+        check("scan flag cleared", bot._scan_running, False)
+
+        albums = {a["album_id"]: a for a in subtitles._album_list(SUB_CHAT)}
+        check("single post is its own album", "m3" in albums, True)
+        check("album rebuilt from consecutive posts", "m5" in albums, True)
+        check("album has 3 files", len(albums["m5"]["files"]), 3)
+        check("album caption kept", albums["m5"]["caption"], "Attack on Titan Series ✅")
+
+        r = subtitles.resolve("Attack on Titan | - | - | -")
+        check("scanned album is searchable", r["reason"], "ok")
+        check("whole album returned", len(r["files"]), 3)
+        check("channel link uses the public username", r["link"],
+              "https://t.me/AniLankaSub/5")
+
+        # incremental: nothing new, cursor is the start point
+        api2 = FakeBot(channel)
+        res2 = asyncio.run(bot._scan_channel(api2, ADMIN, None, subtitles.get_cursor() + 1))
+        check("second scan finds nothing", res2["new_files"], 0)
+        check("second scan starts after the cursor", api2.forwards[0], 8)
+        check("cursor unchanged", subtitles.get_cursor(), 7)
+
+        # a post uploaded while the bot was down is picked up
+        channel[8] = _doc_entry("Solo Leveling S01E03.srt", "Solo Leveling S01E03", 300)
+        api3 = FakeBot(channel)
+        res3 = asyncio.run(bot._scan_channel(api3, ADMIN, None, subtitles.get_cursor() + 1))
+        check("new post found", res3["new_files"], 1)
+        check("new post indexed", subtitles.message_ids(), {3, 5, 6, 7, 8})
+        check("cursor moved", subtitles.get_cursor(), 8)
+        r2 = subtitles.resolve("Solo Leveling | S1 | E3")
+        check("new post searchable", r2["reason"], "ok")
+        check("new post link", r2["link"], "https://t.me/AniLankaSub/8")
+
+
+def test_scan_edges() -> None:
+    print("\n_scan_channel: skips indexed ids, flood retry, errors, full scan")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        # ids already in the index are not forwarded again
+        add(5, "Old S01E01.srt")
+        add(6, "Old S01E02.srt")
+        channel = {
+            5: _doc_entry("Old S01E01.srt"),
+            6: _doc_entry("Old S01E02.srt"),
+            7: _doc_entry("New S01E01.srt", "New S01E01", 500),
+        }
+        api = FakeBot(channel)
+        res = asyncio.run(bot._scan_channel(api, ADMIN, None, 1))
+        check("only the unseen post indexed", res["new_files"], 1)
+        check("indexed ids not forwarded", (5 in api.forwards or 6 in api.forwards), False)
+        check("unseen id forwarded", 7 in api.forwards, True)
+        check("index now has 3 files", subtitles.stats()["count"], 3)
+
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        # flood wait on one id is retried, not skipped
+        channel = {3: _doc_entry("Solo Leveling S01E01.srt", "Solo Leveling S01E01", 100)}
+        api = FakeBot(channel, fail_once={3: RetryAfter(0)})
+        res = asyncio.run(bot._scan_channel(api, ADMIN, None, 1))
+        check("retry after flood wait", res["new_files"], 1)
+        check("same id retried", api.forwards.count(3), 2)
+
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        # a real error (bad channel / rights) stops the scan instead of being
+        # mistaken for "end of channel"
+        class BrokenBot(FakeBot):
+            async def forward_message(self, **kwargs):
+                raise BadRequest("Chat not found")
+
+        res = asyncio.run(bot._scan_channel(BrokenBot({}), ADMIN, None, 1))
+        check("error reported", res["error"], "Chat not found")
+        check("nothing indexed", res["new_files"], 0)
+        check("checked stops at once", res["checked"], 0)
+
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        # /scan all starts from message 1 even when the cursor is far ahead
+        channel = {2: _doc_entry("Old S01E01.srt", "Old S01E01", 100)}
+        subtitles.set_cursor(50)
+        ctx = FakeContext(args=["all"])
+        ctx.bot = FakeBot(channel)
+        msg = FakeMessage(FakeChat(ADMIN, "private"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(msg), ctx))
+        text = msg.texts[0]
+        check("full scan status", "Scan done" in text, True)
+        check("full scan started at #1", "#1–" in text, True)
+        check("full scan found the old post", subtitles.message_ids(), {2})
+        check("full scan moved the cursor back to real end", subtitles.get_cursor(), 2)
+
+
+def test_scan_command() -> None:
+    print("\n/scan command")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        channel = {
+            1: _doc_entry("Solo Leveling S01E01.srt", "Solo Leveling S01E01", 100),
+            2: _doc_entry("Solo Leveling S01E02.srt", "Solo Leveling S01E02", 101),
+        }
+        ctx = FakeContext()
+        ctx.bot = FakeBot(channel)
+        msg = FakeMessage(FakeChat(ADMIN, "private"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(msg), ctx))
+        text = msg.texts[-1]
+        check("scan done reported", "Scan done" in text, True)
+        check("new files reported", "2 file(s)" in text, True)
+        check("index line reported", "index: 2 posts / 2 files" in text, True)
+        check("progress message replaced", len(msg.texts), 1)
+        check("files indexed", subtitles.message_ids(), {1, 2})
+        check("scan flag cleared", bot._scan_running, False)
+
+        # second run with nothing new says so
+        ctx2 = FakeContext()
+        ctx2.bot = FakeBot(channel)
+        msg2 = FakeMessage(FakeChat(ADMIN, "private"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(msg2), ctx2))
+        check("nothing new reported", "nothing new" in msg2.texts[-1], True)
+
+        # a scan already running is not started twice
+        bot._scan_running = True
+        msg3 = FakeMessage(FakeChat(ADMIN, "private"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(msg3), FakeContext()))
+        check("already running message", "already running" in msg3.texts[0], True)
+        bot._scan_running = False
+
+        # ignored in a group and for non-admins
+        gmsg = FakeMessage(FakeChat(MAIN_GROUP, "supergroup"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(gmsg, gmsg.chat), FakeContext()))
+        check("ignored in group", gmsg.texts, [])
+
+        umsg = FakeMessage(FakeChat(RANDOM_USER, "private"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(umsg, umsg.chat, FakeUser(RANDOM_USER)), FakeContext()))
+        check("ignored for non-admin", umsg.texts, [])
+
+        # disabled channel
+        with Patch(SUBTITLE_CHAT_ID=0):
+            dmsg = FakeMessage(FakeChat(ADMIN, "private"))
+            asyncio.run(bot.cmd_scan(FakeUpdate(dmsg), FakeContext()))
+            check("disabled message", "SUBTITLE_CHAT_ID is not set" in dmsg.texts[0], True)
 
 
 def test_answer_sends_document() -> None:
@@ -621,7 +878,7 @@ def test_answer_sends_document() -> None:
         markup = doc["kwargs"].get("reply_markup")
         buttons = [b for row in (getattr(markup, "inline_keyboard", None) or []) for b in row]
         check("channel button attached", len(buttons), 1)
-        check("channel button url", buttons[0].url, "https://t.me/c/5698953558/101")
+        check("channel button url", buttons[0].url, "https://t.me/AniLankaSub/101")
         check("link not pasted in caption", "t.me" in doc["kwargs"]["caption"], False)
 
 
@@ -803,6 +1060,10 @@ def main() -> int:
     test_channel_post_indexing()
     test_pm_forward_backfill()
     test_subs_command()
+    test_cursor_and_ids()
+    test_scan_channel()
+    test_scan_edges()
+    test_scan_command()
     test_answer_sends_document()
     test_answer_multiple_files()
     test_subtitle_hint_beats_refusal()

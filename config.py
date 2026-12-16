@@ -161,10 +161,16 @@ COMMUNITY = (os.getenv("COMMUNITY") or "AniLanka Community").strip()
 # --------------------------------------------------------------------------
 # Subtitle channel
 # --------------------------------------------------------------------------
-# Private channel where the completed-anime subtitles are posted. The bot is
-# an admin there, so it receives every new post; old posts are backfilled by
-# forwarding them to the bot in PM. Set 0 to disable the feature.
+# Public channel where the completed-anime subtitles are posted (@AniLankaSub).
+# The bot is an admin there, so it receives every new post; posts missed while
+# the bot was down are picked up with /scan (or by forwarding them to the bot
+# in PM). Set SUBTITLE_CHAT_ID=0 to disable the feature.
 SUBTITLE_CHAT_ID = _int("SUBTITLE_CHAT_ID", -1005698953558)
+
+# The channel's public username (without @), used for the "Channel post"
+# button: t.me/<username>/<id> opens for everyone, while t.me/c/... links only
+# open for channel members. Leave empty to use the private-channel form.
+SUBTITLE_CHAT_USERNAME = (os.getenv("SUBTITLE_CHAT_USERNAME") or "AniLankaSub").strip().lstrip("@")
 
 # --------------------------------------------------------------------------
 # Behaviour
@@ -175,7 +181,7 @@ BOT_NAME_SI = (os.getenv("BOT_NAME_SI") or "නෙතුකි").strip()
 # Bumped when behaviour changes, so /ping can tell you which copy is running.
 # Useful when the same bot lives on a PC and a host and you are not sure which
 # one answered.
-BOT_VERSION = "1.18"
+BOT_VERSION = "1.19"
 
 # Greet people who join a group.
 WELCOME_ENABLED = (os.getenv("WELCOME_ENABLED") or "true").strip().lower() not in {

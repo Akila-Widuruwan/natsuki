@@ -3,10 +3,15 @@ Find subtitle files posted in the private "Sinhala Subtitles Completed" channel.
 
 The bot is an administrator in that channel, so Telegram delivers every new
 channel post to it (channel_post updates) and we index each document into a
-small SQLite table. The Bot API cannot read a channel's history, so old posts
-are backfilled by forwarding them from the channel to the bot in private chat:
-a forward keeps the original channel id + message id, which is exactly what we
-need for the "Channel post" link button.
+small SQLite table. The Bot API cannot read a channel's history, so posts the
+bot missed while it was down are recovered in two ways:
+
+  - /scan in PM: the bot walks the channel's message ids one by one, asks
+    Telegram to forward each unseen post to the admin (the bot deletes it right
+    away) and indexes whatever document comes back. A forward keeps the
+    original channel id + message id, which is exactly what the "Channel post"
+    link needs. A cursor in the meta table remembers how far the scan got.
+  - forwarding old posts from the channel to the bot by hand (on_pm_media).
 
 Flow (same two-pass idea as the catalogue lookup):
   - persona tells the model to emit  [[sub:Title | S1 | E3 | Sinhala]]
@@ -351,6 +356,10 @@ CREATE TABLE IF NOT EXISTS posts (
     PRIMARY KEY (chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_posts_album ON posts(chat_id, album_id);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 _lock = threading.Lock()
@@ -381,8 +390,17 @@ def configured() -> bool:
 
 
 def post_link(message_id: int, chat_id: int | None = None) -> str:
-    """Private-channel post link: t.me/c/<internal id>/<message id>."""
+    """
+    Link to the original channel post.
+
+    Public channels get the t.me/<username>/<id> form - it opens for everyone,
+    members or not. Without a username we fall back to the private-channel
+    form t.me/c/<internal id>/<message id>, which only opens for members.
+    """
     chat = int(chat_id if chat_id is not None else config.SUBTITLE_CHAT_ID)
+    username = (config.SUBTITLE_CHAT_USERNAME or "").strip().lstrip("@")
+    if username and chat == int(config.SUBTITLE_CHAT_ID):
+        return f"https://t.me/{username}/{int(message_id)}"
     internal = str(abs(chat))
     if internal.startswith("100") and len(internal) > 10:
         internal = internal[3:]
@@ -449,9 +467,56 @@ def clear(chat_id: int | None = None) -> int:
     """Empty the index (tests, or a deliberate reset)."""
     chat = int(chat_id if chat_id is not None else config.SUBTITLE_CHAT_ID)
     with _lock:
-        cur = _db().execute("DELETE FROM posts WHERE chat_id=?", (chat,))
-        _db().commit()
+        db = _db()
+        cur = db.execute("DELETE FROM posts WHERE chat_id=?", (chat,))
+        db.execute("DELETE FROM meta WHERE key=?", (_cursor_key(chat),))
+        db.commit()
     return cur.rowcount
+
+
+def message_ids(chat_id: int | None = None) -> set[int]:
+    """Every channel message id currently in the index."""
+    chat = int(chat_id if chat_id is not None else config.SUBTITLE_CHAT_ID)
+    with _lock:
+        rows = _db().execute(
+            "SELECT message_id FROM posts WHERE chat_id=?", (chat,)
+        ).fetchall()
+    return {int(r[0]) for r in rows}
+
+
+def _cursor_key(chat: int) -> str:
+    return f"cursor:{chat}"
+
+
+def get_cursor(chat_id: int | None = None) -> int:
+    """
+    Highest channel message id a /scan has already walked past (0 = never).
+
+    Kept separately from the index because a channel also holds text posts and
+    service messages: those are not indexed, but the scan should not re-probe
+    them every time.
+    """
+    chat = int(chat_id if chat_id is not None else config.SUBTITLE_CHAT_ID)
+    with _lock:
+        row = _db().execute(
+            "SELECT value FROM meta WHERE key=?", (_cursor_key(chat),)
+        ).fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_cursor(value: int, chat_id: int | None = None) -> None:
+    chat = int(chat_id if chat_id is not None else config.SUBTITLE_CHAT_ID)
+    with _lock:
+        db = _db()
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_cursor_key(chat), str(int(value))),
+        )
+        db.commit()
 
 
 def stats(chat_id: int | None = None) -> dict:

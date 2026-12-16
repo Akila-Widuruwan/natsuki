@@ -29,7 +29,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, Conflict, Forbidden, TelegramError
+from telegram.error import BadRequest, Conflict, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -1161,6 +1161,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/welcome - welcome message එක preview කරන්න",
             "/stickers - sticker pack එකේ තත්ත්වය",
             "`/subs` - subtitle index status (PM)",
+            "`/scan` - subtitle channel එක ආයේ scan කරන්න (PM)",
         ]
     text = "\n".join(lines)
     try:
@@ -1276,7 +1277,8 @@ async def on_pm_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         mime_type=doc.mime_type or "",
         file_size=doc.file_size or 0,
         caption=msg.caption or "",
-        date=_epoch(getattr(msg, "date", None)),
+        date=_epoch(getattr(getattr(msg, "forward_origin", None), "date", None))
+        or _epoch(getattr(msg, "date", None)),
         album_id=getattr(msg, "media_group_id", None),
     )
     seen = _backfill_seen.get(user.id, 0) + 1
@@ -1340,14 +1342,278 @@ async def cmd_subs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     if st["samples"]:
         lines.append("recent: " + " · ".join(s[:40] for s in st["samples"][:3]))
+    cursor = subtitles.get_cursor()
+    if cursor:
+        lines.append(f"scan cursor: #{cursor}")
     lines.append("")
     lines.append("New posts are indexed automatically.")
+    lines.append("/scan - re-read the channel for posts the bot missed while it was down")
     lines.append("Old posts: forward them from the channel to me here in PM.")
     text = "\n".join(lines)
     try:
         await msg.reply_text(text, parse_mode=ParseMode.MARKDOWN)
     except BadRequest:
         await msg.reply_text(text.replace("*", ""))
+
+
+# --------------------------------------------------------------------------
+# /scan - recover subtitle posts the bot missed while it was down
+# --------------------------------------------------------------------------
+# The Bot API cannot list a channel's history, but a bot that is an admin in
+# the channel can ask Telegram to forward any message by its id
+# (forwardMessage). So the scan walks the channel's message ids in order:
+# every unseen post is forwarded to the admin's PM (and deleted at once, so
+# the chat only flickers) and the document in the reply is indexed. Ids that
+# do not exist ("message to forward not found") are skipped; a run of misses
+# means the end of the channel has been reached.
+SCAN_MISS_LIMIT = 12        # consecutive missing ids = end of the channel
+SCAN_MISS_LIMIT_FULL = 30   # ...but be more patient on a full rescan
+SCAN_MAX_IDS = 1000         # safety cap per run
+SCAN_PAUSE = 0.08           # seconds between forwards (stay under flood limits)
+_scan_running = False
+
+
+def _scan_album(mid: int, caption: str, date: int, last: dict | None) -> tuple[str, bool]:
+    """
+    Album id for one scanned post, plus whether that album has a caption.
+
+    forwardMessage brings an album back one file at a time with no
+    media_group_id, so the album is rebuilt from the posts themselves:
+    consecutive message ids, close in time, that share the caption or continue
+    an album whose caption sat on the first item.
+    """
+    if last and mid == last["mid"] + 1 and abs(date - last["date"]) <= 20:
+        if caption and caption == last["caption"]:
+            return last["album"], True
+        if not caption and last["captioned"]:
+            return last["album"], True
+    return f"m{mid}", bool(caption)
+
+
+async def _pause(seconds: float) -> None:
+    """Sleep between scan requests (a separate function so tests can skip it)."""
+    await asyncio.sleep(seconds)
+
+
+def _retry_seconds(exc) -> float:
+    """RetryAfter.retry_after is an int or a timedelta depending on the version."""
+    value = getattr(exc, "retry_after", 1)
+    if hasattr(value, "total_seconds"):
+        return float(value.total_seconds())
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 1.0
+
+
+async def _safe_delete(api, chat_id: int, message_id: int) -> None:
+    """Delete a forwarded probe message; never raise."""
+    for _ in range(3):
+        try:
+            await api.delete_message(chat_id=chat_id, message_id=message_id)
+            return
+        except RetryAfter as exc:
+            await _pause(_retry_seconds(exc) + 0.5)
+        except TelegramError:
+            return
+
+
+async def _edit_status(status, text: str) -> None:
+    if status is None:
+        return
+    try:
+        await status.edit_text(text)
+    except TelegramError:
+        pass
+
+
+async def _scan_channel(
+    api, pm_chat_id: int, status, start: int, miss_limit: int = SCAN_MISS_LIMIT
+) -> dict:
+    """Walk the subtitle channel from message id `start` and index unseen posts."""
+    global _scan_running
+    _scan_running = True
+    chat = int(config.SUBTITLE_CHAT_ID)
+    indexed = subtitles.message_ids(chat)
+    probe = max(1, int(start))
+    misses = 0
+    checked = 0
+    new_files = 0
+    new_albums: set[str] = set()
+    last: dict | None = None
+    error = ""
+    try:
+        while checked < SCAN_MAX_IDS:
+            if probe in indexed:
+                # Already known: no API call needed, just keep walking.
+                misses = 0
+                checked += 1
+                last = None
+                subtitles.set_cursor(probe, chat)
+                probe += 1
+                continue
+
+            try:
+                sent = await api.forward_message(
+                    chat_id=pm_chat_id,
+                    from_chat_id=chat,
+                    message_id=probe,
+                    disable_notification=True,
+                )
+            except RetryAfter as exc:
+                await _pause(_retry_seconds(exc) + 0.5)
+                continue
+            except BadRequest as exc:
+                text = str(exc).lower()
+                # Only "this id has no message" means we are past the end of
+                # the channel. "chat not found" / "not enough rights" is a real
+                # problem and must stop the scan with a visible error.
+                if (
+                    "message to forward not found" in text
+                    or "message not found" in text
+                    or "message_id_invalid" in text
+                ):
+                    misses += 1
+                    checked += 1
+                    if misses >= miss_limit:
+                        break
+                    probe += 1
+                    continue
+                error = str(exc)
+                break
+            except TelegramError as exc:
+                error = str(exc)
+                break
+
+            misses = 0
+            checked += 1
+            subtitles.set_cursor(probe, chat)
+            await _safe_delete(api, pm_chat_id, sent.message_id)
+
+            doc = getattr(sent, "document", None)
+            if doc is not None:
+                caption = (getattr(sent, "caption", None) or "").strip()
+                origin = getattr(sent, "forward_origin", None)
+                date = _epoch(getattr(origin, "date", None)) or _epoch(
+                    getattr(sent, "date", None)
+                )
+                album, captioned = _scan_album(probe, caption, date, last)
+                subtitles.index_post(
+                    chat_id=chat,
+                    message_id=probe,
+                    file_id=doc.file_id,
+                    file_name=doc.file_name or "",
+                    mime_type=doc.mime_type or "",
+                    file_size=doc.file_size or 0,
+                    caption=caption,
+                    date=date,
+                    album_id=album,
+                )
+                indexed.add(probe)
+                new_files += 1
+                new_albums.add(album)
+                last = {
+                    "mid": probe,
+                    "caption": caption,
+                    "date": date,
+                    "album": album,
+                    "captioned": captioned,
+                }
+            else:
+                last = None
+            probe += 1
+
+            if checked % 20 == 0:
+                st = subtitles.stats(chat)
+                await _edit_status(
+                    status,
+                    f"\U0001f50d Scanning the subtitle channel\u2026 checked up to #{probe - 1}\n"
+                    f"found {new_files} new file(s) \u00b7 index now "
+                    f"{st['albums']} posts / {st['count']} files",
+                )
+            await _pause(SCAN_PAUSE)
+    finally:
+        _scan_running = False
+
+    return {
+        "start": max(1, int(start)),
+        "end": probe - 1 if checked else max(1, int(start)) - 1,
+        "checked": checked,
+        "new_files": new_files,
+        "new_posts": len(new_albums),
+        "error": error,
+        "cursor": subtitles.get_cursor(chat),
+    }
+
+
+async def _run_scan(
+    api, pm_chat_id: int, status, start: int, miss_limit: int = SCAN_MISS_LIMIT
+) -> None:
+    """Run a scan and write the result into the status message."""
+    try:
+        res = await _scan_channel(api, pm_chat_id, status, start, miss_limit)
+    except Exception as exc:  # never let a background task die silently
+        log.exception("subtitle scan crashed")
+        await _edit_status(status, f"\u26a0\ufe0f Scan failed: {exc}")
+        return
+
+    st = subtitles.stats()
+    lines = []
+    if res["error"]:
+        lines.append(f"\u26a0\ufe0f Scan stopped: {res['error']}")
+    else:
+        lines.append("\u2705 Scan done")
+    lines.append(f"checked message ids #{res['start']}\u2013#{res['end']} ({res['checked']})")
+    if res["new_files"]:
+        lines.append(f"new: {res['new_posts']} post(s) / {res['new_files']} file(s)")
+    elif not res["error"]:
+        lines.append("nothing new - the index is already up to date")
+    lines.append(f"index: {st['albums']} posts / {st['count']} files")
+    if res["error"]:
+        lines.append("fix the problem and run /scan again")
+    log.info(
+        "subtitle scan done start=%s end=%s checked=%s new_files=%s error=%r",
+        res["start"], res["end"], res["checked"], res["new_files"], res["error"],
+    )
+    await _edit_status(status, "\n".join(lines))
+
+
+async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Admin, PM: re-read the subtitle channel and index anything missed while
+    the bot was down.
+
+    `/scan`     continue right after the last scan
+    `/scan all` walk the whole channel from the first message (fills old gaps)
+    """
+    if not _pm_admin(update):
+        return
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not config.SUBTITLE_CHAT_ID:
+        await msg.reply_text("SUBTITLE_CHAT_ID is not set.")
+        return
+    if _scan_running:
+        await msg.reply_text("A scan is already running - give me a moment to finish it.")
+        return
+
+    args = [str(a).lower() for a in (getattr(context, "args", None) or [])]
+    full = any(a in ("all", "full") for a in args)
+    start = 1 if full else subtitles.get_cursor() + 1
+    miss_limit = SCAN_MISS_LIMIT_FULL if full else SCAN_MISS_LIMIT
+    st = subtitles.stats()
+    status = await msg.reply_text(
+        f"\U0001f50d Scanning the subtitle channel from message #{start}\u2026\n"
+        "Each post is forwarded here for a split second and deleted right away, "
+        "so this chat may flicker - that is normal.\n"
+        f"index now: {st['albums']} posts / {st['count']} files"
+    )
+    coro = _run_scan(context.bot, chat.id, status, start, miss_limit)
+    app = getattr(context, "application", None)
+    if app is not None and hasattr(app, "create_task"):
+        app.create_task(coro)
+    else:
+        await coro
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1576,6 +1842,7 @@ def build_app(webhook: bool = False) -> Application:
     app.add_handler(CommandHandler("sticker", _allowed_only(cmd_sticker)))
     app.add_handler(CommandHandler("stickers", _allowed_only(cmd_stickers)))
     app.add_handler(CommandHandler("subs", _allowed_only(cmd_subs)))
+    app.add_handler(CommandHandler("scan", _allowed_only(cmd_scan)))
     # Someone joining the group (or the bot itself being added). Not wrapped:
     # it needs to see a wrong-group add so it can decline politely.
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))

@@ -151,23 +151,34 @@ instead of padding the list with loose matches. Genres are matched in English
 > එකේ subtitle file එක 🌸
 > **📢 Channel post** → the original post in the subtitle channel
 
-She looks for subtitle files in the private **Sinhala Subtitles Completed**
-channel (`SUBTITLE_CHAT_ID`, the bot is an admin there). Both kinds of posts
-work: one file per episode, and batch posts (a zip or an album of episode
+She looks for subtitle files in the **Sinhala Subtitles Completed** channel
+(`SUBTITLE_CHAT_ID`, `@AniLankaSub`; the bot is an admin there). Both kinds of
+posts work: one file per episode, and batch posts (a zip or an album of episode
 files). For a batch she sends the whole pack; for an episode inside an album
 she sends only that episode's file. Several files go out together as one
 Telegram album, with the channel-post button on a short follow-up message
-(Telegram does not allow buttons on media groups).
+(Telegram does not allow buttons on media groups). The button uses the public
+`t.me/AniLankaSub/<id>` link, so it opens for everyone — channel member or not.
 
-The index lives in `data/subtitles.db` and is built in two ways:
+The index lives in `data/subtitles.db` and is built in three ways:
 
 - **New posts** are indexed automatically as they are published (the bot
   receives every channel post because it is an admin there).
-- **Old posts** are backfilled by an admin: open the channel, select the old
-  posts, forward them to the bot's private chat. The bot indexes them quietly
-  and replies with a progress count every 25 forwards. The forward keeps the
-  original channel + message id, which is what the 📢 button needs.
-  `/subs` in the bot's PM shows how many posts/files are indexed.
+- **Posts missed while the bot was down:** run **`/scan`** in the bot's PM.
+  The Bot API cannot list a channel's history, so the bot walks the channel's
+  message ids one by one and asks Telegram to forward each unseen post to your
+  PM (`forwardMessage` works by message id for an admin bot). Each forward is
+  deleted right away — the chat only flickers — and the document in the reply
+  is indexed. A cursor remembers how far the scan got, so `/scan` continues
+  from there; `/scan all` walks the whole channel from message #1 to fill
+  older gaps. A run of missing ids means the end of the channel; a real error
+  (bad channel, lost admin rights) stops the scan and says why.
+- **Old posts** can also be backfilled by hand: open the channel, select the
+  old posts, forward them to the bot's private chat. The bot indexes them
+  quietly and replies with a progress count every 25 forwards. The forward
+  keeps the original channel + message id, which is what the 📢 button needs.
+  `/subs` in the bot's PM shows how many posts/files are indexed and the scan
+  cursor.
 
 When she cannot find it, she says so honestly (or asks which episode / which
 anime if none was named). She never promises a subtitle that is not in the
@@ -541,6 +552,7 @@ that is genuinely always-on.
 | `/welcome` | *(admin)* preview the welcome message |
 | `/stickers` | *(admin)* sticker pack status |
 | `/subs` | *(admin, PM)* subtitle index status + backfill hint |
+| `/scan` | *(admin, PM)* re-read the subtitle channel for posts the bot missed (`/scan all` = from message #1) |
 
 ---
 
@@ -592,7 +604,8 @@ needed, 15 scenarios, all should pass.
 | `GEMINI_THINKING` | `low` | `off` = fastest/cheapest, `default` = let Google decide |
 | `GEMINI_MAX_OUTPUT_TOKENS` | `1024` | reply cap; thinking shares this budget, so do not go tiny |
 | `SITE_URL` | `https://anilanka.netlify.app` | the site she helps with |
-| `SUBTITLE_CHAT_ID` | `-1005698953558` | private subtitle channel; `0` disables subtitle search |
+| `SUBTITLE_CHAT_ID` | `-1005698953558` | subtitle channel; `0` disables subtitle search |
+| `SUBTITLE_CHAT_USERNAME` | `AniLankaSub` | public username for the channel-post button (`t.me/<name>/<id>`); empty = `t.me/c/...` |
 | `CHANNEL_URL` | `https://t.me/AniLankaMain` | update channel |
 | `COMMUNITY` | `AniLanka Community` | shown in `/start` and welcomes |
 | `WELCOME_ENABLED` | `true` | greet new group members |
@@ -640,7 +653,7 @@ test_clean.py output-cleanup tests (foreign scripts, kaomoji, markdown)
 test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
-test_subtitles.py subtitle channel index + search + send tests
+test_subtitles.py subtitle channel index + search + send + /scan tests
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -657,7 +670,7 @@ python test_clean.py        :: output scrubber, no keys needed
 python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
 python test_catalog.py      :: site lookup logic, no keys or network needed
-python test_subtitles.py    :: subtitle channel index + search, no keys or network needed
+python test_subtitles.py    :: subtitle channel index + search + /scan, no keys or network needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing
