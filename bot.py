@@ -1146,6 +1146,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"_{site_info.CREDIT_LINE}_",
         "",
         "/site - site link ටික",
+        "/sub <anime> <episode> - subtitle file එකක් හොයන්න",
         "/sticker - sticker එකක් එවන්න",
         "/reset - මගේ මතකය මකන්න",
         "/id - chat ID එක බලන්න",
@@ -1635,6 +1636,60 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await coro
 
 
+# --------------------------------------------------------------------------
+# /sub - public subtitle lookup command (anyone in the group, no AI)
+# --------------------------------------------------------------------------
+async def cmd_sub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    `/sub <anime> [season] [episode] [language]` - anyone in the group.
+
+    A deterministic, AI-free shortcut to the same subtitle index the chat
+    lookup uses: parse the text, search locally, send the file(s) with the
+    channel-post button. No Gemini call, so it costs nothing per use.
+    """
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user:
+        return
+
+    raw = " ".join(str(a) for a in (getattr(context, "args", None) or [])).strip()
+    if not raw:
+        await _send(
+            msg,
+            "මොන subtitle එකද ඕන? මෙහෙම ලියන්න 🌸\n"
+            "/sub Solo Leveling episode 3\n"
+            "/sub Jujutsu Kaisen S2 E5 English\n"
+            "/sub Frieren complete",
+        )
+        return
+
+    refusal = _gate(user.id, chat.id)
+    if refusal:
+        await _send(msg, refusal)
+        return
+    _touch(user.id, chat.id)
+
+    if "|" in raw:
+        # Canonical form typed by hand: "Solo Leveling | S1 | E3 | Sinhala"
+        value = raw
+    else:
+        title = subtitles.extract_title(raw)
+        value = subtitles.build_value(title, raw) if title else raw
+
+    result = subtitles.resolve(value)
+    log.info(
+        "sub command user=%s value=%r reason=%s files=%d",
+        user.id, value, result["reason"], len(result.get("files") or []),
+    )
+    text = subtitles.command_caption(result)
+    buttons = subtitles.buttons_for(result)
+    if result["reason"] == "ok" and result.get("files"):
+        if await _send_subtitle_files(msg, result, text, buttons):
+            return
+    await _send(msg, text, buttons=buttons)
+
+
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     n = memory.clear(update.effective_chat.id)
     await _send(update.effective_message, f"හරි, මගේ මතකය මැකුවා 🧹 ({n} messages)")
@@ -1861,6 +1916,7 @@ def build_app(webhook: bool = False) -> Application:
     app.add_handler(CommandHandler("sticker", _allowed_only(cmd_sticker)))
     app.add_handler(CommandHandler("stickers", _allowed_only(cmd_stickers)))
     app.add_handler(CommandHandler("subs", _allowed_only(cmd_subs)))
+    app.add_handler(CommandHandler("sub", _allowed_only(cmd_sub)))
     app.add_handler(CommandHandler("scan", _allowed_only(cmd_scan)))
     # Someone joining the group (or the bot itself being added). Not wrapped:
     # it needs to see a wrong-group add so it can decline politely.

@@ -186,6 +186,22 @@ When she cannot find it, she says so honestly (or asks which episode / which
 anime if none was named). She never promises a subtitle that is not in the
 index.
 
+**`/sub` is the same lookup as a plain command, open to everyone in the group:**
+
+```
+/sub Solo Leveling episode 3
+/sub Jujutsu Kaisen S2 E5 English
+/sub Solo Leveling | S1 | E3 | Sinhala
+/sub Frieren complete
+```
+
+It parses the words locally (`extract_title` + `build_value`, or the pipe form
+as-is), searches the same index and sends the file(s) with the 📢 channel-post
+button — **no Gemini call**, so it is instant and free. The caption is built in
+Python (`subtitles.command_caption`). No arguments shows a usage hint; the
+normal per-user / per-chat cooldown applies so the group cannot be flooded.
+A batch zip that answers an episode request is captioned as the complete pack.
+
 **Subtitle requests never get a "site" answer.** Any message that mentions
 subtitles (`subtitle`, `subs`, `srt`, `උපසිරැසි`, `සබ්`...) is routed straight
 to the subtitle index, even if the chat model forgets the `[[sub:...]]` tag
@@ -543,6 +559,7 @@ that is genuinely always-on.
 |---|---|
 | `/start` | Greeting + how to talk to it |
 | `/site` | AniLanka links (site, request, my list, channel) |
+| `/sub` | Anyone: find a subtitle file — `/sub Solo Leveling episode 3`, `/sub Jujutsu Kaisen S2 E5 English`, `/sub Frieren complete` (no AI used) |
 | `/sticker` | Send a sticker (`/sticker 😭` for a specific mood) |
 | `/help` | Command list |
 | `/reset` | Forget this chat's conversation history |

@@ -22,6 +22,7 @@ from telegram.error import BadRequest, RetryAfter
 import bot
 import catalog
 import config
+import persona
 import subtitles
 
 SUB_CHAT = -1005698953558
@@ -879,6 +880,84 @@ def test_scan_command() -> None:
         check("post indexed after service posts", subtitles.message_ids(), {3})
 
 
+def test_sub_command() -> None:
+    print("\n/sub command (anyone in the group, no AI)")
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}):
+        seed_solo()
+
+        def run(args, user=RANDOM_USER, fresh=True):
+            if fresh:
+                bot._user_last.clear()
+                bot._chat_last.clear()
+            chat = FakeChat(MAIN_GROUP, "supergroup")
+            msg = FakeMessage(chat)
+            ctx = FakeContext(args=args)
+            asyncio.run(bot.cmd_sub(FakeUpdate(msg, chat, FakeUser(user)), ctx))
+            return msg
+
+        # plain words: title + episode + language
+        msg = run(["Solo", "Leveling", "episode", "3", "sinhala"])
+        check("episode file sent", len(msg.documents), 1)
+        check("right file", msg.documents[0]["document"], "FILE101")
+        cap = msg.documents[0]["kwargs"]["caption"]
+        check("caption names the episode", "episode 3" in cap, True)
+        markup = msg.documents[0]["kwargs"].get("reply_markup")
+        buttons = [b for row in (getattr(markup, "inline_keyboard", None) or []) for b in row]
+        check("channel button attached", len(buttons), 1)
+        check("channel button url", buttons[0].url, "https://t.me/AniLankaSub/101")
+
+        # S2 E3 short form
+        msg = run(["Solo", "Leveling", "S2", "E3"])
+        check("season+episode short form", msg.documents[0]["document"], "FILE103")
+
+        # canonical pipe form typed by hand
+        msg = run(["Solo Leveling | S1 | E3 | Sinhala"])
+        check("pipe form works", msg.documents[0]["document"], "FILE101")
+
+        # a missing episode: honest Sinhala not-found, nothing sent
+        msg = run(["Solo", "Leveling", "episode", "9"])
+        check("missing episode sends no file", len(msg.documents), 0)
+        check("missing episode says not found",
+              any("හොයාගන්න බැරි" in t for t in msg.texts), True)
+
+        # no arguments: usage hint
+        msg = run([])
+        check("usage hint sent", any("/sub Solo Leveling episode 3" in t for t in msg.texts), True)
+        check("usage sends no file", len(msg.documents), 0)
+
+        # a multi-file album: whole album as a media group + button message
+        add(401, "Frieren S01E01.srt", "Frieren Season 1 Sinhala Subtitles", album="g2")
+        add(402, "Frieren S01E02.srt", "", album="g2")
+        add(403, "Frieren S01E03.srt", "", album="g2")
+        add(404, "Frieren S01E04.srt", "", album="g2")
+        msg = run(["Frieren"])
+        check("album sent as one media group", len(msg.groups), 1)
+        check("album has 4 files", len(msg.groups[0]["media"]), 4)
+        check("button follow-up sent",
+              any("Channel post" in t for t in msg.texts), True)
+
+        # a batch zip answering an episode request says "complete pack"
+        add(201, "Solo Leveling S01 Complete.zip",
+            "Solo Leveling Season 1 Complete Batch Sinhala Subtitles", date=2000)
+        msg = run(["Solo", "Leveling", "episode", "7"])
+        check("batch zip sent", len(msg.documents), 1)
+        check("batch zip file", msg.documents[0]["document"], "FILE201")
+        check("batch caption says complete pack",
+              "complete pack" in msg.documents[0]["kwargs"]["caption"], True)
+
+        # anti-spam: a second /sub right away from the same user is refused
+        run(["Solo", "Leveling", "episode", "3"], fresh=False)
+        msg = run(["Solo", "Leveling", "episode", "3"], fresh=False)
+        check("cooldown refuses the repeat", len(msg.documents), 0)
+        check("cooldown message", msg.texts[0], persona.MSG_RATE_LIMIT)
+
+        # subtitle search disabled
+        with Patch(SUBTITLE_CHAT_ID=0):
+            msg = run(["Solo", "Leveling", "episode", "3"])
+            check("disabled sends no file", len(msg.documents), 0)
+            check("disabled says so", any("වැඩ කරන්නේ නැහැ" in t for t in msg.texts), True)
+
+
 def test_answer_sends_document() -> None:
     print("\n_answer flow with a subtitle lookup")
     with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}):
@@ -1101,6 +1180,7 @@ def main() -> int:
     test_scan_channel()
     test_scan_edges()
     test_scan_command()
+    test_sub_command()
     test_answer_sends_document()
     test_answer_multiple_files()
     test_subtitle_hint_beats_refusal()

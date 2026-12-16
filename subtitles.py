@@ -846,6 +846,39 @@ def fallback_caption(result: dict) -> str:
     return f"අන්න {title} එකේ subtitle file එක 🌸"
 
 
+def command_caption(result: dict) -> str:
+    """
+    Short Sinhala caption for the /sub command (no AI involved).
+
+    Same honesty as fallback_caption(), plus a usage hint when no anime was
+    named and a clearer wording when a batch pack answers an episode request.
+    """
+    req: SubRequest = result["req"]
+    title = req.title or "ඒ anime"
+    ep = _ep_num(req.episode)
+    reason = result["reason"]
+
+    if reason == "no_title":
+        return (
+            "මොන anime එකේ subtitle එකද ඕන? මෙහෙම ලියන්න 🌸\n"
+            "/sub Solo Leveling episode 3\n"
+            "/sub Jujutsu Kaisen S2 E5 English"
+        )
+    if reason != "ok":
+        return fallback_caption(result)
+
+    files = result.get("files") or []
+    if len(files) > 1:
+        return f"අන්න {title} එකේ subtitle files {len(files)} ක් 🌸"
+    first = files[0] if files else {}
+    if req.episode is not None and first.get("episode") is None:
+        # A batch zip / complete pack answered an episode request.
+        return f"අන්න {title} එකේ complete pack එක 🌸 (episode {ep} එකත් ඒකේ ඇතුළේ)"
+    if req.episode is not None:
+        return f"අන්න {title} episode {ep} එකේ subtitle file එක 🌸"
+    return f"අන්න {title} එකේ subtitle file එක 🌸"
+
+
 def buttons_for(result: dict) -> list[list[tuple[str, str]]]:
     """Inline button back to the original channel post."""
     if result["reason"] == "ok" and result.get("link"):
