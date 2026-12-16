@@ -171,8 +171,10 @@ The index lives in `data/subtitles.db` and is built in three ways:
   deleted right away — the chat only flickers — and the document in the reply
   is indexed. A cursor remembers how far the scan got, so `/scan` continues
   from there; `/scan all` walks the whole channel from message #1 to fill
-  older gaps. A run of missing ids means the end of the channel; a real error
-  (bad channel, lost admin rights) stops the scan and says why.
+  older gaps. A run of missing ids means the end of the channel; service
+  messages ("channel created", "photo changed") can't be forwarded by
+  Telegram and are skipped (the summary counts them); a real error (bad
+  channel, lost admin rights) stops the scan and says why.
 - **Old posts** can also be backfilled by hand: open the channel, select the
   old posts, forward them to the bot's private chat. The bot indexes them
   quietly and replies with a progress count every 25 forwards. The forward

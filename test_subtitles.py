@@ -639,6 +639,8 @@ class FakeBot:
         entry = self.channel.get(message_id)
         if entry is None:
             raise BadRequest("Message to forward not found")
+        if entry.get("unforwardable"):
+            raise BadRequest("Bad Request: the message can't be forwarded")
         self._next += 1
         return FakeSent(self._next, entry)
 
@@ -779,6 +781,23 @@ def test_scan_edges() -> None:
         check("checked stops at once", res["checked"], 0)
 
     with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        # service messages at the top of the channel ("channel created",
+        # "photo changed") exist as ids but cannot be forwarded: skip them
+        # instead of stopping the scan (this is what broke the first /scan)
+        channel = {
+            1: {"document": None, "caption": "", "date": 10, "unforwardable": True},
+            2: {"document": None, "caption": "", "date": 11, "unforwardable": True},
+            3: _doc_entry("Solo Leveling S01E01.srt", "Solo Leveling S01E01", 100),
+        }
+        api = FakeBot(channel)
+        res = asyncio.run(bot._scan_channel(api, ADMIN, None, 1))
+        check("unforwardable post is not an error", res["error"], "")
+        check("scan continues after service posts", res["new_files"], 1)
+        check("skipped counted", res["skipped"], 2)
+        check("post after service messages indexed", subtitles.message_ids(), {3})
+        check("cursor at the real post", subtitles.get_cursor(), 3)
+
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
         # /scan all starts from message 1 even when the cursor is far ahead
         channel = {2: _doc_entry("Old S01E01.srt", "Old S01E01", 100)}
         subtitles.set_cursor(50)
@@ -840,6 +859,24 @@ def test_scan_command() -> None:
             dmsg = FakeMessage(FakeChat(ADMIN, "private"))
             asyncio.run(bot.cmd_scan(FakeUpdate(dmsg), FakeContext()))
             check("disabled message", "SUBTITLE_CHAT_ID is not set" in dmsg.texts[0], True)
+
+    # a channel whose first posts are service messages: the status reports
+    # them as skipped and still finishes the scan
+    with TempIndex(), Patch(SUBTITLE_CHAT_ID=SUB_CHAT, ADMIN_IDS={ADMIN}), NoPause():
+        channel = {
+            1: {"document": None, "caption": "", "date": 1, "unforwardable": True},
+            2: {"document": None, "caption": "", "date": 2, "unforwardable": True},
+            3: _doc_entry("Solo Leveling S01E01.srt", "Solo Leveling S01E01", 100),
+        }
+        ctx = FakeContext()
+        ctx.bot = FakeBot(channel)
+        msg = FakeMessage(FakeChat(ADMIN, "private"))
+        asyncio.run(bot.cmd_scan(FakeUpdate(msg), ctx))
+        text = msg.texts[-1]
+        check("service-post scan still done", "Scan done" in text, True)
+        check("no error line", "Scan stopped" in text, False)
+        check("skipped line shown", "skipped: 2 message(s)" in text, True)
+        check("post indexed after service posts", subtitles.message_ids(), {3})
 
 
 def test_answer_sends_document() -> None:

@@ -1438,6 +1438,7 @@ async def _scan_channel(
     probe = max(1, int(start))
     misses = 0
     checked = 0
+    skipped = 0
     new_files = 0
     new_albums: set[str] = set()
     last: dict | None = None
@@ -1465,6 +1466,17 @@ async def _scan_channel(
                 continue
             except BadRequest as exc:
                 text = str(exc).lower()
+                # Service messages (channel created / photo changed / pinned)
+                # exist as message ids but Telegram refuses to forward them.
+                # Skip them like a missing id - they are not an error.
+                if "can't be forwarded" in text or "cannot be forwarded" in text:
+                    skipped += 1
+                    misses += 1
+                    checked += 1
+                    if misses >= miss_limit:
+                        break
+                    probe += 1
+                    continue
                 # Only "this id has no message" means we are past the end of
                 # the channel. "chat not found" / "not enough rights" is a real
                 # problem and must stop the scan with a visible error.
@@ -1539,6 +1551,7 @@ async def _scan_channel(
         "start": max(1, int(start)),
         "end": probe - 1 if checked else max(1, int(start)) - 1,
         "checked": checked,
+        "skipped": skipped,
         "new_files": new_files,
         "new_posts": len(new_albums),
         "error": error,
@@ -1568,12 +1581,18 @@ async def _run_scan(
         lines.append(f"new: {res['new_posts']} post(s) / {res['new_files']} file(s)")
     elif not res["error"]:
         lines.append("nothing new - the index is already up to date")
+    if res.get("skipped"):
+        lines.append(
+            f"skipped: {res['skipped']} message(s) Telegram won't forward "
+            "(service posts like 'channel created' / 'photo changed')"
+        )
     lines.append(f"index: {st['albums']} posts / {st['count']} files")
     if res["error"]:
         lines.append("fix the problem and run /scan again")
     log.info(
-        "subtitle scan done start=%s end=%s checked=%s new_files=%s error=%r",
-        res["start"], res["end"], res["checked"], res["new_files"], res["error"],
+        "subtitle scan done start=%s end=%s checked=%s skipped=%s new_files=%s error=%r",
+        res["start"], res["end"], res["checked"], res.get("skipped", 0),
+        res["new_files"], res["error"],
     )
     await _edit_status(status, "\n".join(lines))
 
