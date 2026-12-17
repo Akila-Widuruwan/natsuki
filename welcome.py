@@ -27,7 +27,7 @@ MAX_CAPTION = 1000  # Telegram allows 1024 for media captions
 
 # Placeholders an admin may use in a welcome. Order is only for the help text.
 PLACEHOLDERS = (
-    ("{mention}", "අලුත් මෙම්බර්ව tag කරන link එක (නැත්නම් මුලටම auto දානවා)"),
+    ("{mention}", "අලුත් මෙම්බර්ව tag කරන link එක (දාපු තැනට විතරයි)"),
     ("{name}", "අලුත් මෙම්බර්ගේ නම"),
     ("{chat}", "group එකේ නම"),
     ("{bot_mention}", "මගේ username එක"),
@@ -181,14 +181,12 @@ def fill_html(template_html: str, *, mention: str, name: str, chat_title: str,
     """
     Fill placeholders in an HTML template (already escaped/formatted).
 
-    {mention} is inserted as real HTML; {name} and {chat} are escaped so a
-    member name or group title can never break the markup. A missing
-    {mention} is prepended so the new member is always tagged.
+    {mention} is inserted as real HTML where the admin put it; {name} and
+    {chat} are escaped so a member name or group title can never break the
+    markup. Nothing is added on its own: a template without {mention} is sent
+    exactly as written, with no tag on top.
     """
     text = template_html or ""
-    if "{mention}" not in text:
-        # Empty caption (e.g. a photo with no text): just tag the member.
-        text = "{mention}\n\n" + text if text.strip() else "{mention}"
     values = _tokens(name, chat_title, bot_username)
     values["{name}"] = html.escape(name or "මිතුරා", quote=False)
     values["{chat}"] = html.escape(chat_title or "අපේ group", quote=False)

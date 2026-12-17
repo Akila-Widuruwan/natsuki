@@ -58,8 +58,8 @@ dedupe so a normal join that arrives both ways is only greeted once.
 message in the group (text, a GIF, a photo or a video, with any formatting and
 URL buttons), then **reply to it with `/setwelcome`**. That exact message
 becomes the welcome: formatting, media and buttons are kept and sent to every
-new member. Placeholders `{mention}` (tags the new member, auto-added to the
-caption if you forget), `{name}`, `{chat}`, `{bot_mention}`, `{site}`,
+new member. Placeholders `{mention}` (tags the new member — inserted only where
+you put it, nothing is added on top), `{name}`, `{chat}`, `{bot_mention}`, `{site}`,
 `{channel}`, `{credit}` are filled in for each member — in the text/caption
 and in the button labels/URLs. A plain `/setwelcome <text>` still works too
 (plain text, HTML escaped). `/welcome` previews the current welcome (custom or

@@ -372,7 +372,8 @@ def test_render() -> None:
                          bot_username="Nethukii_bot")
     text = out["text"]
     mention = '<a href="tg://user?id=7">A&lt;B&gt;</a>'
-    check("missing {mention} prepended", text.startswith(mention + "\n\n"), True)
+    check("no {mention} -> no tag added", "tg://user" in text, False)
+    check("no {mention} -> text starts as written", text.startswith("<b>Hi</b> A&lt;B&gt;,"), True)
     check("formatting preserved", "<b>Hi</b>" in text, True)
     check("member name escaped", "A&lt;B&gt;" in text, True)
     check("group title escaped", "AniLanka &amp; Co" in text, True)
@@ -390,8 +391,18 @@ def test_render() -> None:
     explicit = dict(spec, text="Hello {mention}!")
     out = welcome.render(explicit, user_id=7, first_name="Akila", chat_title="AniLanka",
                          bot_username="Nethukii_bot")
-    check("explicit {mention} kept in place", out["text"].startswith("Hello <a href="), True)
-    check("mention not added twice", out["text"].count("tg://user?id=7"), 1)
+    check("explicit {mention} kept in place", out["text"], "Hello " + mention.replace("A&lt;B&gt;", "Akila") + "!")
+    check("mention appears only once", out["text"].count("tg://user?id=7"), 1)
+
+    mid = dict(spec, text="Line one\n{mention} line two\n{name}")
+    out = welcome.render(mid, user_id=7, first_name="Akila", chat_title="AniLanka",
+                         bot_username="Nethukii_bot")
+    check("mention stays exactly where placed",
+          out["text"], "Line one\n" + mention.replace("A&lt;B&gt;", "Akila") + " line two\nAkila")
+
+    empty_cap = welcome.render(dict(spec, text=""), user_id=7, first_name="Akila",
+                               chat_title="AniLanka", bot_username="Nethukii_bot")
+    check("empty template stays empty (no tag)", empty_cap["text"], "")
 
     empty_name = welcome.render(dict(spec, text="Hello {name} {bot_mention}"), user_id=8,
                                 first_name="", chat_title="AniLanka", bot_username="")
@@ -457,6 +468,18 @@ def test_setwelcome_reply() -> None:
         check("button label", kb.inline_keyboard[0][0].text, "🎬 Watch")
         check("button url filled", kb.inline_keyboard[0][0].url, anilanka.SITE_URL)
 
+        # a message without {mention} is sent exactly as written - no tag on top
+        plain_target = FakeMessage(Chat(GROUP), "template")
+        plain_target.text_html = "ආයුබෝවන්! {chat} එකට සාදරයෙන් පිළිගන්නවා 🌸"
+        upd, msg = admin_update("/setwelcome", replied=plain_target)
+        asyncio.run(bot.cmd_setwelcome(upd, ctx))
+        kind, text, kwargs = msg.replies[1]
+        check("no {mention} -> no tag in preview", "tg://user" in text, False)
+        check("no {mention} -> text starts as written", text.startswith("ආයුබෝවන්!"), True)
+        check("no {mention} -> {chat} still filled", "AniLanka එකට" in text, True)
+        check("no {mention} -> template saved as-is",
+              saved_spec(mem)["text"], "ආයුබෝවන්! {chat} එකට සාදරයෙන් පිළිගන්නවා 🌸")
+
         # GIF with caption + buttons
         gif = FakeMessage(Chat(GROUP))
         gif.animation = Media("GIF_FILE")
@@ -474,7 +497,7 @@ def test_setwelcome_reply() -> None:
         check("preview caption text", "අලුත් මෙම්බර්" in caption, True)
         check("preview GIF has buttons", kwargs.get("reply_markup") is not None, True)
 
-        # photo without caption: mention is added automatically
+        # photo without caption: caption stays empty, nothing is added on top
         photo = FakeMessage(Chat(GROUP))
         photo.photo = [Media("small"), Media("PHOTO_BIG")]
         upd, msg = admin_update("/setwelcome", replied=photo)
@@ -484,7 +507,8 @@ def test_setwelcome_reply() -> None:
         check("photo biggest size saved", spec["file_id"], "PHOTO_BIG")
         kind, caption, kwargs = msg.replies[1]
         check("preview sends the photo", kind, "photo")
-        check("empty caption becomes the mention", caption, f'<a href="tg://user?id={ADMIN}">Akila</a>')
+        check("empty caption stays empty", caption, "")
+        check("no caption sent at all", kwargs.get("caption"), None)
 
         # replying to a sticker is rejected politely, old spec stays
         sticker = FakeMessage(Chat(GROUP))
@@ -735,7 +759,8 @@ def test_on_new_members() -> None:
         kind, caption, kwargs = msg.replies[0]
         check("video welcome sent as video", kind, "video")
         check("video file id used", kwargs.get("video"), "VD1")
-        check("empty caption still tags the member", 'tg://user?id=113' in caption, True)
+        check("empty caption stays empty (no tag added)", caption, "")
+        check("no caption sent at all", kwargs.get("caption"), None)
 
         # a stale file id falls back to a plain text welcome instead of silence
         bot._welcomed_recent.clear()

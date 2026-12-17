@@ -1395,7 +1395,8 @@ def _welcome_help() -> str:
         "",
         "2) නැත්නම් එකපාරම text එකක් ලියන්න: /setwelcome <message>",
         "",
-        "Message එකේ මේවා තැන අනුව auto replace වෙනවා:",
+        "Message එකේ මේවා තැන අනුව auto replace වෙනවා (දාපු තැනට විතරයි):",
+        "  අලුත් මෙම්බර්ව tag කරන්න ඕන තැනට {mention} දාන්න — නැත්නම් tag වෙන්නේ නැහැ.",
     ]
     for token, desc in welcome.PLACEHOLDERS:
         lines.append(f"  {token} - {desc}")
