@@ -45,6 +45,7 @@ import config
 import persona
 import stickers
 import subtitles
+import welcome
 import webserver
 from gemini import (
     AllKeysExhausted,
@@ -1133,10 +1134,12 @@ async def cmd_site(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # --------------------------------------------------------------------------
 # Welcome messages (greet new members, editable by admins)
 # --------------------------------------------------------------------------
-# A custom template lives in the settings table of the memory DB, so it
-# survives restarts and /reset and travels with data/.
-WELCOME_KEY = "welcome_template"
-WELCOME_MAX_LEN = 3000
+# A custom welcome is captured from a real message: an admin replies to it
+# with /setwelcome. Text/caption formatting, GIF/photo/video and URL buttons
+# all travel into the welcome. It lives in the settings table of the memory
+# DB, so it survives restarts and /reset and travels with data/.
+WELCOME_KEY = welcome.KEY
+WELCOME_LEGACY_KEY = welcome.LEGACY_KEY
 
 # A join can reach us twice when the bot is an admin: once as a
 # new_chat_members service message and once as a chat_member update. Greet
@@ -1158,13 +1161,19 @@ def _mark_welcomed(chat_id: int, user_id: int) -> bool:
     return True
 
 
-def _welcome_custom() -> str:
-    """The admin-saved welcome template, or '' when the built-ins are used."""
-    return memory.get_setting(WELCOME_KEY)
+def _welcome_spec() -> dict:
+    """The saved welcome (reply-captured spec or old plain template), or {}."""
+    spec = welcome.loads(memory.get_setting(WELCOME_KEY))
+    if spec:
+        return spec
+    legacy = memory.get_setting(WELCOME_LEGACY_KEY).strip()
+    if legacy:
+        return welcome.legacy_spec(legacy)
+    return {}
 
 
-def _welcome_for(user, chat_title: str, bot_username: str, custom: str = "") -> str:
-    """Build the welcome HTML for one member (built-in or admin template)."""
+def _builtin_welcome(user, chat_title: str, bot_username: str) -> str:
+    """One of the built-in greetings, filled for this member."""
     raw_name = (getattr(user, "first_name", None) or "").strip()
     shown = html.escape(raw_name or "හොඳ මිතුරා")
     mention = f'<a href="tg://user?id={user.id}">{shown}</a>'
@@ -1172,9 +1181,87 @@ def _welcome_for(user, chat_title: str, bot_username: str, custom: str = "") -> 
         mention=mention,
         chat_title=html.escape(chat_title or "අපේ group"),
         bot_username=bot_username,
-        custom=custom,
-        name=raw_name,
     )
+
+
+def _welcome_payload(user, chat_title: str, bot_username: str, spec: dict) -> dict:
+    return welcome.render(
+        spec,
+        user_id=user.id,
+        first_name=getattr(user, "first_name", None) or "",
+        chat_title=chat_title or "",
+        bot_username=bot_username,
+    )
+
+
+def _welcome_plain_fallback(text_html: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text_html))
+
+
+async def _send_welcome(msg, user, chat_title: str, bot_username: str,
+                        spec: dict) -> None:
+    """Greet one member as a reply to `msg` (not quoting it)."""
+    if not spec:
+        await _send_html(msg, _builtin_welcome(user, chat_title, bot_username))
+        return
+    p = _welcome_payload(user, chat_title, bot_username, spec)
+    kb = _keyboard(p["buttons"])
+    kind = p["kind"]
+    caption = p["text"] or None
+    try:
+        if kind == "photo":
+            await msg.reply_photo(photo=p["file_id"], caption=caption,
+                                  parse_mode=ParseMode.HTML, reply_markup=kb,
+                                  do_quote=False)
+        elif kind == "animation":
+            await msg.reply_animation(animation=p["file_id"], caption=caption,
+                                      parse_mode=ParseMode.HTML, reply_markup=kb,
+                                      do_quote=False)
+        elif kind == "video":
+            await msg.reply_video(video=p["file_id"], caption=caption,
+                                  parse_mode=ParseMode.HTML, reply_markup=kb,
+                                  do_quote=False)
+        else:
+            await msg.reply_text(
+                p["text"], parse_mode=ParseMode.HTML, reply_markup=kb,
+                do_quote=False,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+    except BadRequest as exc:
+        log.warning("welcome send failed (%s) - falling back to plain text", exc)
+        await msg.reply_text(_welcome_plain_fallback(p["text"]))
+
+
+async def _send_welcome_to(bot, chat_id: int, user, chat_title: str,
+                           bot_username: str, spec: dict) -> None:
+    """Same welcome, sent straight to a chat (no message to reply to)."""
+    if not spec:
+        await _send_html_to(bot, chat_id, _builtin_welcome(user, chat_title, bot_username))
+        return
+    p = _welcome_payload(user, chat_title, bot_username, spec)
+    kb = _keyboard(p["buttons"])
+    kind = p["kind"]
+    caption = p["text"] or None
+    try:
+        if kind == "photo":
+            await bot.send_photo(chat_id=chat_id, photo=p["file_id"], caption=caption,
+                                 parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif kind == "animation":
+            await bot.send_animation(chat_id=chat_id, animation=p["file_id"],
+                                     caption=caption, parse_mode=ParseMode.HTML,
+                                     reply_markup=kb)
+        elif kind == "video":
+            await bot.send_video(chat_id=chat_id, video=p["file_id"], caption=caption,
+                                 parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            await bot.send_message(
+                chat_id=chat_id, text=p["text"], parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+    except BadRequest as exc:
+        log.warning("welcome send failed (%s) - falling back to plain text", exc)
+        await bot.send_message(chat_id=chat_id, text=_welcome_plain_fallback(p["text"]))
 
 
 def _is_group_member(member) -> bool:
@@ -1229,13 +1316,12 @@ async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not humans:
         log.info("welcome skipped: only bots joined chat=%s", chat.id)
         return
-    custom = _welcome_custom()
+    spec = _welcome_spec()
     for member in humans:
         if not _mark_welcomed(chat.id, member.id):
             log.info("welcome skipped: user=%s already greeted just now", member.id)
             continue
-        text = _welcome_for(member, chat.title or "", bot_username, custom)
-        await _send_html(msg, text)
+        await _send_welcome(msg, member, chat.title or "", bot_username, spec)
         log.info("welcomed user=%s in chat=%s", member.id, chat.id)
 
 
@@ -1272,10 +1358,10 @@ async def on_member_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not _mark_welcomed(chat.id, user.id):
         log.info("welcome skipped: user=%s already greeted just now", user.id)
         return
-    text = _welcome_for(
-        user, chat.title or "", context.bot.username or "", _welcome_custom()
+    await _send_welcome_to(
+        context.bot, chat.id, user, chat.title or "",
+        context.bot.username or "", _welcome_spec(),
     )
-    await _send_html_to(context.bot, chat.id, text)
     log.info("welcomed user=%s in chat=%s", user.id, chat.id)
 
 
@@ -1285,27 +1371,33 @@ async def cmd_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     user = update.effective_user
     chat = update.effective_chat
-    custom = _welcome_custom()
-    text = _welcome_for(
-        user, chat.title or "test group", context.bot.username or "", custom
+    msg = update.effective_message
+    spec = _welcome_spec()
+    kind = "custom" if spec else "default"
+    await _send(
+        msg,
+        f"Welcome message preview ({kind}) 👇\n\n"
+        "වෙනස් කරන්න: message එකකට reply කරලා /setwelcome\n"
+        "Default ටිකට ආපහු යන්න: /resetwelcome",
     )
-    kind = "custom" if custom else "default"
-    await _send_html(
-        update.effective_message,
-        f"Welcome message preview ({kind}) 👇\n\n{text}\n\n"
-        "වෙනස් කරන්න: /setwelcome — default ටිකට ආපහු යන්න: /resetwelcome",
+    await _send_welcome(
+        msg, user, chat.title or "test group", context.bot.username or "", spec
     )
 
 
 def _welcome_help() -> str:
     lines = [
-        "✏️ Welcome message එක වෙනස් කරන්න මෙහෙම යවන්න:",
+        "✏️ Welcome message එක වෙනස් කරන්න දෙවිදිහක් තියෙනවා:",
         "",
-        "/setwelcome <ඔයාට කියන්න ඕන message එක>",
+        "1) ඔයා හදපු message එකකට (text, GIF, photo, video — buttons තිබුණත්) "
+        "reply කරලා /setwelcome එවන්න.",
+        "   Formatting, GIF, photo, buttons ඔක්කොම ඒ විදිහටම අලුත් මෙම්බර්ලාට යවනවා.",
+        "",
+        "2) නැත්නම් එකපාරම text එකක් ලියන්න: /setwelcome <message>",
         "",
         "Message එකේ මේවා තැන අනුව auto replace වෙනවා:",
     ]
-    for token, desc in site_info.WELCOME_PLACEHOLDERS:
+    for token, desc in welcome.PLACEHOLDERS:
         lines.append(f"  {token} - {desc}")
     lines += [
         "",
@@ -1319,36 +1411,56 @@ def _welcome_help() -> str:
 
 
 async def cmd_setwelcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Save a custom welcome message: /setwelcome <text> (admin only)."""
+    """
+    Save a welcome (admin only).
+
+    Reply to a message with /setwelcome to use that message - its text or
+    caption, formatting, GIF/photo/video and URL buttons. Or write
+    /setwelcome <text> for a plain-text welcome.
+    """
     if not is_admin(update):
         return
     msg = update.effective_message
-    parts = (msg.text or "").split(None, 1)
-    body = parts[1].strip() if len(parts) > 1 else ""
-    if not body:
-        await _send(msg, _welcome_help())
-        return
-    if len(body) > WELCOME_MAX_LEN:
-        await _send(
-            msg,
-            f"අනේ මේක ටිකක් දිග වැඩියි ({len(body)} characters). "
-            f"{WELCOME_MAX_LEN} characters ට අඩුවෙන් එවන්න 🌸",
+    replied = getattr(msg, "reply_to_message", None)
+    if replied is not None:
+        spec, error = welcome.parse_message(replied)
+        if spec is None:
+            await _send(msg, error)
+            return
+        memory.set_setting(WELCOME_KEY, welcome.dumps(spec))
+        memory.delete_setting(WELCOME_LEGACY_KEY)
+        log.info(
+            "welcome spec updated by admin=%s kind=%s buttons=%d",
+            update.effective_user.id, spec["kind"],
+            sum(len(row) for row in spec["buttons"]),
         )
-        return
-    memory.set_setting(WELCOME_KEY, body)
-    log.info(
-        "welcome template updated by admin=%s (%d chars)",
-        update.effective_user.id, len(body),
-    )
-    preview = _welcome_for(
-        update.effective_user,
-        update.effective_chat.title or "test group",
-        context.bot.username or "",
-        body,
-    )
-    await _send_html(
+    else:
+        parts = (msg.text or "").split(None, 1)
+        body = parts[1].strip() if len(parts) > 1 else ""
+        if not body:
+            await _send(msg, _welcome_help())
+            return
+        if len(body) > welcome.MAX_TEXT:
+            await _send(
+                msg,
+                f"අනේ මේක ටිකක් දිග වැඩියි ({len(body)} characters). "
+                f"{welcome.MAX_TEXT} characters ට අඩුවෙන් එවන්න 🌸",
+            )
+            return
+        memory.set_setting(WELCOME_LEGACY_KEY, body)
+        memory.delete_setting(WELCOME_KEY)
+        log.info(
+            "welcome template updated by admin=%s (%d chars)",
+            update.effective_user.id, len(body),
+        )
+    await _send(
         msg,
-        "✅ Welcome message එක save කළා! දැන් අලුත් මෙම්බර්ලාට මේක යවනවා 👇\n\n" + preview,
+        "✅ Welcome message එක save කළා! දැන් අලුත් මෙම්බර්ලාට මේක යවනවා 👇",
+    )
+    await _send_welcome(
+        msg, update.effective_user,
+        update.effective_chat.title or "test group",
+        context.bot.username or "", _welcome_spec(),
     )
 
 
@@ -1357,7 +1469,10 @@ async def cmd_resetwelcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_admin(update):
         return
     msg = update.effective_message
-    if memory.delete_setting(WELCOME_KEY):
+    removed = memory.delete_setting(WELCOME_KEY)
+    if memory.delete_setting(WELCOME_LEGACY_KEY):
+        removed = True
+    if removed:
         log.info("welcome template reset by admin=%s", update.effective_user.id)
         await _send(msg, "හරි! Custom welcome message එක අයින් කරලා default ඒවට ආපහු දැම්මා 🌸")
     else:
@@ -1384,7 +1499,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/keys - API key තත්ත්වය",
             "/models - model chain එක",
             "/welcome - welcome message එක preview කරන්න",
-            "/setwelcome <text> - welcome message එක වෙනස් කරන්න",
+            "/setwelcome - message එකකට reply කරලා welcome එක set කරන්න",
             "/resetwelcome - default welcome ටිකට ආපහු යන්න",
             "/stickers - sticker pack එකේ තත්ත්වය",
             "`/subs` - subtitle index status (PM)",

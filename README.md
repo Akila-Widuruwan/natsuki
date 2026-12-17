@@ -54,15 +54,18 @@ are picked up both from the `new_chat_members` service message and from
 `chat_member` updates (join requests / approved joins), with a two-minute
 dedupe so a normal join that arrives both ways is only greeted once.
 
-**The welcome is editable.** Admins run `/setwelcome <text>` in the group or in
-PM to save their own message; placeholders `{mention}` (tags the new member,
-auto-added at the top if you forget), `{name}`, `{chat}`, `{bot_mention}`,
-`{site}`, `{channel}`, `{credit}` are filled in automatically. The text is
-treated as plain text (HTML is escaped) so nobody can break the markup.
-`/welcome` previews the current welcome (custom or default), and
-`/resetwelcome` goes back to the built-in three. The custom template lives in
-`data/natsuki.db`, so it survives restarts and `/reset` and travels with
-`data/`.
+**The welcome is editable — with GIFs, photos and buttons.** Admins prepare a
+message in the group (text, a GIF, a photo or a video, with any formatting and
+URL buttons), then **reply to it with `/setwelcome`**. That exact message
+becomes the welcome: formatting, media and buttons are kept and sent to every
+new member. Placeholders `{mention}` (tags the new member, auto-added to the
+caption if you forget), `{name}`, `{chat}`, `{bot_mention}`, `{site}`,
+`{channel}`, `{credit}` are filled in for each member — in the text/caption
+and in the button labels/URLs. A plain `/setwelcome <text>` still works too
+(plain text, HTML escaped). `/welcome` previews the current welcome (custom or
+default) exactly as members will see it, and `/resetwelcome` goes back to the
+built-in three. The welcome lives in `data/natsuki.db`, so it survives
+restarts and `/reset` and travels with `data/`.
 
 **Helps with the site.** She knows every page of AniLanka — watching, searching,
 My List, Google sign-in, the request page, subtitles. Ask `site eke anime ekak
@@ -585,7 +588,7 @@ that is genuinely always-on.
 | `/keys` | *(admin)* status of every API key |
 | `/models` | *(admin)* model fallback chain |
 | `/welcome` | *(admin)* preview the welcome message (custom or default) |
-| `/setwelcome <text>` | *(admin)* save a custom welcome message; `{mention}`, `{name}`, `{chat}`, `{bot_mention}`, `{site}`, `{channel}`, `{credit}` are filled in |
+| `/setwelcome` | *(admin)* reply to a message (text, GIF, photo, video, with buttons) to use it as the welcome; `/setwelcome <text>` sets a plain-text welcome. Placeholders `{mention}`, `{name}`, `{chat}`, `{bot_mention}`, `{site}`, `{channel}`, `{credit}` are filled in |
 | `/resetwelcome` | *(admin)* drop the custom welcome and use the built-in three again |
 | `/stickers` | *(admin)* sticker pack status |
 | `/subs` | *(admin, PM)* subtitle index status + backfill hint |
@@ -692,6 +695,7 @@ test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no 
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
 test_subtitles.py subtitle channel index + search + send + /scan tests
 test_welcome.py welcome greeting + /setwelcome /resetwelcome tests
+welcome.py    custom welcome capture (text/GIF/photo/video + buttons) and rendering
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
