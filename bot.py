@@ -393,25 +393,62 @@ async def _send(
 # A catalogue lookup plus a second generation takes a few seconds. Silence for
 # that long reads as "she ignored me", so we post a placeholder immediately and
 # turn it into the real answer when the lookup lands.
-_LOADING_BASE = "පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා බලන්නම්"
-# Telegram has no native spinner, so the dots grow one by one on the same
-# message: "බලන්නම්" -> "බලන්නම්." -> "බලන්නම්.." -> "බලන්නම්..."
-# A 2-frame hourglass flip just looked like a static emoji.
-_DOTS = ("", ".", "..", "...")
+# The placeholder is picked at random and greets the person who asked by name,
+# so the same sentence never shows up twice in a row. Each entry is
+# (with name, without name) - the plain form is used when Telegram gives us no
+# first name. All of them are soft, spoken Sinhala with no slang.
+_LOADING_LINES = (
+    ("{name}, පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා බලන්නම්",
+     "පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා බලන්නම්"),
+    ("{name}, ටිකක් ඉන්න... මන් ඉක්මනට බලලා කියන්නම්",
+     "ටිකක් ඉන්න... මන් ඉක්මනට බලලා කියන්නම්"),
+    ("හ්ම්ම් {name}... පොඩ්ඩක් බලලා එන්නම්",
+     "හ්ම්ම්... පොඩ්ඩක් බලලා එන්නම්"),
+    ("{name} අනේ ටිකක් ඉන්න... මන් හොයලා බලන්නම්",
+     "අනේ ටිකක් ඉන්න... මන් හොයලා බලන්නම්"),
+    ("ඉන්න {name}... මන් බලලා කියන්නම්",
+     "ඉන්න... මන් බලලා කියන්නම්"),
+    ("{name}, ඔන්න මන් බලන්නම්... පොඩ්ඩක් ඉන්න",
+     "ඔන්න මන් බලන්නම්... පොඩ්ඩක් ඉන්න"),
+)
+_LOADING_BASE = _LOADING_LINES[0][1]
+# Telegram has no native spinner, so big dots grow one by one on the same
+# message: "බලන්නම්" -> "බලන්නම් ●" -> "බලන්නම් ●●" -> "බලන්නම් ●●●"
+_DOTS = ("", " ●", " ●●", " ●●●")
 _DOT_EVERY = 1.0
 # A 🤔 sticker under the placeholder while she checks the catalogue.
 _THINKING_EMOJI = "🤔"
 
+# Index of the last line used, so the next pick is always a different one.
+_last_loading_pick = -1
 
-def _loading_text(step: int = 0) -> str:
-    return f"{_LOADING_BASE}{_DOTS[step % len(_DOTS)]}"
+
+def _asker_name(user) -> str:
+    """The asker's first name, cleaned up for the placeholder. '' if missing."""
+    raw = getattr(user, "first_name", None) or ""
+    return " ".join(str(raw).split())[:24]
 
 
-async def _send_loading(msg):
+def _loading_line(name: str = "") -> str:
+    """Pick a random placeholder line, never the same one twice in a row."""
+    global _last_loading_pick
+    name = (name or "").strip()
+    choices = [i for i in range(len(_LOADING_LINES)) if i != _last_loading_pick]
+    idx = random.choice(choices)
+    _last_loading_pick = idx
+    with_name, plain = _LOADING_LINES[idx]
+    return with_name.format(name=name) if name else plain
+
+
+def _loading_text(step: int = 0, base: str = "") -> str:
+    return f"{base or _LOADING_BASE}{_DOTS[step % len(_DOTS)]}"
+
+
+async def _send_loading(msg, base: str = ""):
     """Post the placeholder. Returns the Message, or None if it could not be sent."""
     try:
         return await msg.reply_text(
-            _loading_text(),
+            _loading_text(0, base),
             do_quote=True,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
@@ -450,8 +487,8 @@ async def _drop_thinking_sticker(sticker_msg) -> None:
         pass
 
 
-async def _spin_loading(message, stop: asyncio.Event) -> None:
-    """Grow the dots while we work. Telegram has no native spinner."""
+async def _spin_loading(message, stop: asyncio.Event, base: str = "") -> None:
+    """Grow the big dots while we work. Telegram has no native spinner."""
     i = 0
     while not stop.is_set():
         try:
@@ -461,7 +498,7 @@ async def _spin_loading(message, stop: asyncio.Event) -> None:
             pass
         i += 1
         try:
-            await message.edit_text(_loading_text(i))
+            await message.edit_text(_loading_text(i, base))
         except Exception:
             # Message deleted, or rate limited - just stop animating.
             return
@@ -885,9 +922,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: st
         if request:
             # Answer instantly with a placeholder - the lookup plus the second
             # generation take a few seconds and silence looks like a dud.
-            loading = await _send_loading(msg)
+            loading_base = _loading_line(_asker_name(user))
+            loading = await _send_loading(msg, loading_base)
             if loading is not None:
-                spinner = asyncio.create_task(_spin_loading(loading, spin_stop))
+                spinner = asyncio.create_task(
+                    _spin_loading(loading, spin_stop, loading_base)
+                )
             thinking = await _send_thinking_sticker(msg)
             try:
                 if request.kind == "genre":

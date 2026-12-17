@@ -456,14 +456,56 @@ def test_keyboard() -> None:
 def test_loading_text() -> None:
     print("\nplaceholder text")
 
+    # Random, personal lines: several templates, each with a named and a plain
+    # form, and no template ever repeats back to back.
+    check("several placeholder lines", len(bot._LOADING_LINES) >= 5, True)
+    named = [w for w, _ in bot._LOADING_LINES]
+    plain = [p for _, p in bot._LOADING_LINES]
+    check("every named line greets the asker", all("{name}" in w for w in named), True)
+    check("no placeholder left unformatted", all("{name}" not in p for p in plain), True)
+    check("all lines are distinct", len(set(named + plain)) == 2 * len(named), True)
+    check("lines are non-empty", all(w.strip() and p.strip() for w, p in bot._LOADING_LINES), True)
+
+    # The asker's name is used, and only the asker's name.
+    seen_names = [bot._loading_line("Akila") for _ in range(30)]
+    check("named line includes the asker", all("Akila" in s for s in seen_names), True)
+    check("no literal placeholder left", any("{name}" in s for s in seen_names), False)
+    check("named picks come from the templates",
+          all(any(s == w.format(name="Akila") for w, _ in bot._LOADING_LINES) for s in seen_names), True)
+    check("no name -> plain line", bot._loading_line("") in plain, True)
+    check("no name -> no dangling comma", bot._loading_line("").startswith(","), False)
+
+    # Never the same line twice in a row.
+    picks = [bot._loading_line("Akila") for _ in range(40)]
+    check("never repeats the same line twice in a row",
+          any(a == b for a, b in zip(picks, picks[1:])), False)
+    check("all lines actually get used", len(set(picks)), len(bot._LOADING_LINES))
+
+    # Name clean-up.
+    class FakeUser:
+        def __init__(self, first_name):
+            self.first_name = first_name
+
+    check("name trimmed", bot._asker_name(FakeUser("  Akila  ")), "Akila")
+    check("newlines collapsed", bot._asker_name(FakeUser("Akila\nWiduruwan")), "Akila Widuruwan")
+    check("missing name -> empty", bot._asker_name(FakeUser(None)), "")
+    check("long name clipped", len(bot._asker_name(FakeUser("x" * 100))), 24)
+
+    # Big-dot animation.
     check("placeholder asks for a moment", "පොඩ්ඩක් ඉන්න" in bot._LOADING_BASE, True)
     check("placeholder promises a quick check", "බලන්නම්" in bot._LOADING_BASE, True)
     check("dot frames differ", len(set(bot._DOTS)) == 4, True)
-    check("dot frames grow", list(bot._DOTS), ["", ".", "..", "..."])
+    check("dot frames use the big dot and grow", list(bot._DOTS), ["", " ●", " ●●", " ●●●"])
+    check("no small-dot frames left", any("." in d for d in bot._DOTS), False)
     check("frame 0 is the bare text", bot._loading_text(0), bot._LOADING_BASE)
-    check("frame 2 adds two dots", bot._loading_text(2), bot._LOADING_BASE + "..")
+    check("frame 2 adds two big dots", bot._loading_text(2), bot._LOADING_BASE + " ●●")
     check("frames cycle", bot._loading_text(4), bot._LOADING_BASE)
+    check("custom base keeps its own text", bot._loading_text(1, "ඉන්න Akila... මන් බලන්නම්"),
+          "ඉන්න Akila... මන් බලන්නම් ●")
     check("no hourglass left", "⏳" in bot._LOADING_BASE + "".join(bot._DOTS), False)
+    banned = ("බං", "බන්", "මචං", "මචන්", "අඩෝ", "යකෝ", "බොස්")
+    joined = " ".join(named + plain)
+    check("no slang in placeholder lines", any(b in joined for b in banned), False)
     check("thinking emoji is a real pack mood",
           stickers.pack.pick(bot._THINKING_EMOJI) is not None
           if stickers.pack.loaded else True, True)

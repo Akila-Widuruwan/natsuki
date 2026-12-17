@@ -64,15 +64,18 @@ anything. The check calls the site's own `/api/search`, so it always reflects
 what members see right now, including titles added today.
 
 **Says "one sec" instead of going quiet.** A lookup plus a second generation
-takes a few seconds, so she immediately posts `පොඩ්ඩක් ඉන්න... මන් පටස් ගාලා
-බලන්නම්`, grows the dots one by one (no dot → `.` → `..` → `...`) on that same
-message, and drops a 🤔 sticker from the Lucky Star pack underneath it while
-she checks. When the answer is ready the dots stop, the sticker is removed,
-and the placeholder is edited into the real reply (or deleted if a banner
-photo replaces it). A 2-frame hourglass flip read as a static emoji, which is
-why the dots grow instead. When there is no banner (a title missing, or the
-site unreachable) the same placeholder is edited into the text reply, so
-there is never a leftover "checking" bubble.
+takes a few seconds, so she immediately posts a placeholder that greets the
+asker by name, picked at random from several natural lines (e.g.
+`Akila, ටිකක් ඉන්න... මන් ඉක්මනට බලලා කියන්නම්`), never the same line twice in
+a row. Big dots grow one by one on that same message
+(no dot → `●` → `●●` → `●●●`), and she drops a 🤔 sticker from the Lucky Star
+pack underneath it while she checks. When the answer is ready the dots stop,
+the sticker is removed, and the placeholder is edited into the real reply (or
+deleted if a banner photo replaces it). A 2-frame hourglass flip read as a
+static emoji, and small `.` dots looked too tiny, which is why big dots grow
+instead. When there is no banner (a title missing, or the site unreachable)
+the same placeholder is edited into the text reply, so there is never a
+leftover "checking" bubble.
 
 **Why it is a two-step lookup.** She cannot see the database, so instead of
 guessing she asks for a lookup (`[[site:Title]]`), the bot searches the site
