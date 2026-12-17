@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS counters (
     name  TEXT PRIMARY KEY,
     value INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -84,6 +89,29 @@ class Memory:
         with self._lock:
             row = self._db.execute("SELECT COUNT(*) FROM messages").fetchone()
         return row[0] if row else 0
+
+    # -- settings (survive /reset, which only clears messages) --------------
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            self._db.commit()
+
+    def delete_setting(self, key: str) -> bool:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            self._db.commit()
+        return cur.rowcount > 0
 
     def close(self) -> None:
         with self._lock:

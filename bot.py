@@ -32,6 +32,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -684,6 +685,20 @@ async def _send_html(msg, text: str) -> None:
         await msg.reply_text(plain)
 
 
+async def _send_html_to(bot, chat_id: int, text: str) -> None:
+    """HTML message straight to a chat, when there is no message to reply to."""
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except BadRequest:
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        await bot.send_message(chat_id=chat_id, text=plain)
+
+
 # Buddy-slang and blunt imperatives make her sound like one of the boys instead
 # of a cute girl. The persona forbids them, but Gemini still slips them in, so
 # we clean up the visible reply.
@@ -1115,6 +1130,61 @@ async def cmd_site(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+# --------------------------------------------------------------------------
+# Welcome messages (greet new members, editable by admins)
+# --------------------------------------------------------------------------
+# A custom template lives in the settings table of the memory DB, so it
+# survives restarts and /reset and travels with data/.
+WELCOME_KEY = "welcome_template"
+WELCOME_MAX_LEN = 3000
+
+# A join can reach us twice when the bot is an admin: once as a
+# new_chat_members service message and once as a chat_member update. Greet
+# each person once inside a short window so they never get two hellos.
+_WELCOMED_TTL = 120.0
+_welcomed_recent: dict[tuple[int, int], float] = {}
+
+
+def _mark_welcomed(chat_id: int, user_id: int) -> bool:
+    """True the first time we greet someone; False for a duplicate event."""
+    now = time.monotonic()
+    for key, ts in list(_welcomed_recent.items()):
+        if now - ts > _WELCOMED_TTL:
+            _welcomed_recent.pop(key, None)
+    key = (chat_id, user_id)
+    if key in _welcomed_recent:
+        return False
+    _welcomed_recent[key] = now
+    return True
+
+
+def _welcome_custom() -> str:
+    """The admin-saved welcome template, or '' when the built-ins are used."""
+    return memory.get_setting(WELCOME_KEY)
+
+
+def _welcome_for(user, chat_title: str, bot_username: str, custom: str = "") -> str:
+    """Build the welcome HTML for one member (built-in or admin template)."""
+    raw_name = (getattr(user, "first_name", None) or "").strip()
+    shown = html.escape(raw_name or "හොඳ මිතුරා")
+    mention = f'<a href="tg://user?id={user.id}">{shown}</a>'
+    return site_info.welcome_text(
+        mention=mention,
+        chat_title=html.escape(chat_title or "අපේ group"),
+        bot_username=bot_username,
+        custom=custom,
+        name=raw_name,
+    )
+
+
+def _is_group_member(member) -> bool:
+    """Is this ChatMember state 'in the group' (including a restricted member)?"""
+    status = getattr(member, "status", "") or ""
+    if status in ("member", "administrator", "creator"):
+        return True
+    return status == "restricted" and bool(getattr(member, "is_member", False))
+
+
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Greet people who join, and introduce herself when she is added."""
     msg = update.effective_message
@@ -1125,6 +1195,7 @@ async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     joined = list(msg.new_chat_members or [])
     if not joined:
         return
+    log.info("join event chat=%s (%s) members=%d", chat.id, chat.title, len(joined))
 
     bot_just_added = any(m.id == context.bot.id for m in joined)
 
@@ -1137,9 +1208,12 @@ async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 chat.id, chat.title,
             )
             await _send(msg, site_info.wrong_group_text())
+        else:
+            log.info("join ignored: chat=%s is not in ALLOWED_CHAT_IDS", chat.id)
         return
 
     if not config.WELCOME_ENABLED:
+        log.info("welcome skipped: WELCOME_ENABLED is off")
         return
 
     bot_username = context.bot.username or ""
@@ -1152,16 +1226,57 @@ async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # Bulk joins (e.g. someone adding their alt accounts) - cap it so we do not
     # flood the group with a dozen greetings.
     humans = [m for m in joined if not m.is_bot][:3]
-    chat_title = html.escape(chat.title or "අපේ group")
-
+    if not humans:
+        log.info("welcome skipped: only bots joined chat=%s", chat.id)
+        return
+    custom = _welcome_custom()
     for member in humans:
-        name = html.escape(member.first_name or "හොඳ මිතුරා")
-        mention = f'<a href="tg://user?id={member.id}">{name}</a>'
-        text = site_info.welcome_text(
-            mention=mention, chat_title=chat_title, bot_username=bot_username
-        )
+        if not _mark_welcomed(chat.id, member.id):
+            log.info("welcome skipped: user=%s already greeted just now", member.id)
+            continue
+        text = _welcome_for(member, chat.title or "", bot_username, custom)
         await _send_html(msg, text)
         log.info("welcomed user=%s in chat=%s", member.id, chat.id)
+
+
+async def on_member_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Greet joins that arrive as a chat_member update instead of a service message.
+
+    Groups with "approve new members" (join requests) and some invite flows
+    report a join only this way, and Telegram sends chat_member updates only to
+    admin bots. A normal join can arrive both ways - _mark_welcomed dedupes.
+    """
+    change = update.chat_member
+    chat = update.effective_chat
+    if not change or not chat:
+        return
+    new_member = change.new_chat_member
+    user = new_member.user if new_member else None
+    if not user or user.is_bot:
+        return
+    old_in = _is_group_member(change.old_chat_member) if change.old_chat_member else False
+    if old_in or not _is_group_member(new_member):
+        return
+
+    log.info(
+        "member joined chat=%s (%s) user=%s via chat_member",
+        chat.id, chat.title, user.id,
+    )
+    if not _chat_allowed(update):
+        log.info("join ignored: chat=%s is not in ALLOWED_CHAT_IDS", chat.id)
+        return
+    if not config.WELCOME_ENABLED:
+        log.info("welcome skipped: WELCOME_ENABLED is off")
+        return
+    if not _mark_welcomed(chat.id, user.id):
+        log.info("welcome skipped: user=%s already greeted just now", user.id)
+        return
+    text = _welcome_for(
+        user, chat.title or "", context.bot.username or "", _welcome_custom()
+    )
+    await _send_html_to(context.bot, chat.id, text)
+    log.info("welcomed user=%s in chat=%s", user.id, chat.id)
 
 
 async def cmd_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1170,14 +1285,83 @@ async def cmd_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     user = update.effective_user
     chat = update.effective_chat
-    name = html.escape(user.first_name or "මිතුරා")
-    mention = f'<a href="tg://user?id={user.id}">{name}</a>'
-    text = site_info.welcome_text(
-        mention=mention,
-        chat_title=html.escape(chat.title or "test group"),
-        bot_username=context.bot.username or "",
+    custom = _welcome_custom()
+    text = _welcome_for(
+        user, chat.title or "test group", context.bot.username or "", custom
     )
-    await _send_html(update.effective_message, "Welcome message preview 👇\n\n" + text)
+    kind = "custom" if custom else "default"
+    await _send_html(
+        update.effective_message,
+        f"Welcome message preview ({kind}) 👇\n\n{text}\n\n"
+        "වෙනස් කරන්න: /setwelcome — default ටිකට ආපහු යන්න: /resetwelcome",
+    )
+
+
+def _welcome_help() -> str:
+    lines = [
+        "✏️ Welcome message එක වෙනස් කරන්න මෙහෙම යවන්න:",
+        "",
+        "/setwelcome <ඔයාට කියන්න ඕන message එක>",
+        "",
+        "Message එකේ මේවා තැන අනුව auto replace වෙනවා:",
+    ]
+    for token, desc in site_info.WELCOME_PLACEHOLDERS:
+        lines.append(f"  {token} - {desc}")
+    lines += [
+        "",
+        "උදාහරණය:",
+        "/setwelcome {mention} ආයුබෝවන්! {chat} එකට සාදරයෙන් පිළිගන්නවා 🌸",
+        "",
+        "/welcome - preview එක බලන්න",
+        "/resetwelcome - default messages ටිකට ආපහු යන්න",
+    ]
+    return "\n".join(lines)
+
+
+async def cmd_setwelcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Save a custom welcome message: /setwelcome <text> (admin only)."""
+    if not is_admin(update):
+        return
+    msg = update.effective_message
+    parts = (msg.text or "").split(None, 1)
+    body = parts[1].strip() if len(parts) > 1 else ""
+    if not body:
+        await _send(msg, _welcome_help())
+        return
+    if len(body) > WELCOME_MAX_LEN:
+        await _send(
+            msg,
+            f"අනේ මේක ටිකක් දිග වැඩියි ({len(body)} characters). "
+            f"{WELCOME_MAX_LEN} characters ට අඩුවෙන් එවන්න 🌸",
+        )
+        return
+    memory.set_setting(WELCOME_KEY, body)
+    log.info(
+        "welcome template updated by admin=%s (%d chars)",
+        update.effective_user.id, len(body),
+    )
+    preview = _welcome_for(
+        update.effective_user,
+        update.effective_chat.title or "test group",
+        context.bot.username or "",
+        body,
+    )
+    await _send_html(
+        msg,
+        "✅ Welcome message එක save කළා! දැන් අලුත් මෙම්බර්ලාට මේක යවනවා 👇\n\n" + preview,
+    )
+
+
+async def cmd_resetwelcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Drop the custom welcome and go back to the built-in messages."""
+    if not is_admin(update):
+        return
+    msg = update.effective_message
+    if memory.delete_setting(WELCOME_KEY):
+        log.info("welcome template reset by admin=%s", update.effective_user.id)
+        await _send(msg, "හරි! Custom welcome message එක අයින් කරලා default ඒවට ආපහු දැම්මා 🌸")
+    else:
+        await _send(msg, "දැනට custom welcome message එකක් නැහැ — default ඒවම යවනවා 🌸")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1200,6 +1384,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/keys - API key තත්ත්වය",
             "/models - model chain එක",
             "/welcome - welcome message එක preview කරන්න",
+            "/setwelcome <text> - welcome message එක වෙනස් කරන්න",
+            "/resetwelcome - default welcome ටිකට ආපහු යන්න",
             "/stickers - sticker pack එකේ තත්ත්වය",
             "`/subs` - subtitle index status (PM)",
             "`/scan` - subtitle channel එක ආයේ scan කරන්න (PM)",
@@ -1953,6 +2139,8 @@ def build_app(webhook: bool = False) -> Application:
     app.add_handler(CommandHandler("keys", _allowed_only(cmd_keys)))
     app.add_handler(CommandHandler("models", _allowed_only(cmd_models)))
     app.add_handler(CommandHandler("welcome", _allowed_only(cmd_welcome)))
+    app.add_handler(CommandHandler("setwelcome", _allowed_only(cmd_setwelcome)))
+    app.add_handler(CommandHandler("resetwelcome", _allowed_only(cmd_resetwelcome)))
     app.add_handler(CommandHandler("sticker", _allowed_only(cmd_sticker)))
     app.add_handler(CommandHandler("stickers", _allowed_only(cmd_stickers)))
     app.add_handler(CommandHandler("subs", _allowed_only(cmd_subs)))
@@ -1961,6 +2149,9 @@ def build_app(webhook: bool = False) -> Application:
     # Someone joining the group (or the bot itself being added). Not wrapped:
     # it needs to see a wrong-group add so it can decline politely.
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members))
+    # Joins reported only as a member-status change (join requests / approved
+    # joins). Also does its own whitelist check, like on_new_members.
+    app.add_handler(ChatMemberHandler(on_member_status, ChatMemberHandler.CHAT_MEMBER))
     # New posts in the subtitle channel (the bot is an admin there). Wrapped:
     # _chat_allowed explicitly allows SUBTITLE_CHAT_ID.
     app.add_handler(

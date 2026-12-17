@@ -12,6 +12,7 @@ from one place.
 
 from __future__ import annotations
 
+import html
 import random
 
 import config
@@ -176,8 +177,76 @@ def _fill(template: str, *, mention: str, chat: str, bot_mention: str) -> str:
     )
 
 
-def welcome_text(*, mention: str, chat_title: str, bot_username: str) -> str:
-    """A cute Sinhala welcome. `mention` must already be HTML-escaped."""
+# Placeholders an admin may use in a custom welcome (/setwelcome). Order
+# matters for the help text only.
+WELCOME_PLACEHOLDERS = (
+    ("{mention}", "අලුත් මෙම්බර්ව tag කරන link එක (නැත්නම් මුලටම auto දානවා)"),
+    ("{name}", "අලුත් මෙම්බර්ගේ නම"),
+    ("{chat}", "group එකේ නම"),
+    ("{bot_mention}", "මගේ username එක"),
+    ("{site}", "AniLanka site link එක"),
+    ("{channel}", "Telegram channel link එක"),
+    ("{credit}", "made with 💕 by AniLanka Community"),
+)
+
+
+def custom_welcome_text(
+    template: str,
+    *,
+    mention: str,
+    name: str,
+    chat_title: str,
+    bot_username: str,
+) -> str:
+    """
+    Fill an admin-written welcome template.
+
+    The template is plain text: HTML special characters are escaped first, so
+    a member name or group title can never break the markup. Only our own
+    placeholders are inserted as HTML afterwards. Unknown {tokens} are left
+    alone, and a missing {mention} is prepended so the new member is always
+    tagged. `mention` is pre-built HTML, `chat_title` is already escaped.
+    """
+    text = (template or "").strip()
+    if "{mention}" not in text:
+        text = "{mention}\n\n" + text
+    safe = html.escape(text, quote=False)
+    values = {
+        "{mention}": mention,
+        "{name}": html.escape(name or "මිතුරා", quote=False),
+        "{chat}": chat_title,
+        "{bot_mention}": f"@{bot_username}" if bot_username else "නෙතුකි",
+        "{site}": SITE_URL,
+        "{channel}": CHANNEL_URL,
+        "{credit}": CREDIT_LINE,
+    }
+    for token, value in values.items():
+        safe = safe.replace(token, value)
+    return safe
+
+
+def welcome_text(
+    *,
+    mention: str,
+    chat_title: str,
+    bot_username: str,
+    custom: str = "",
+    name: str = "",
+) -> str:
+    """
+    A cute Sinhala welcome. `mention` must already be HTML-escaped.
+
+    When the admins have saved a custom template it wins; otherwise one of
+    the built-in greetings is picked at random.
+    """
+    if custom:
+        return custom_welcome_text(
+            custom,
+            mention=mention,
+            name=name,
+            chat_title=chat_title,
+            bot_username=bot_username,
+        )
     template = random.choice(_WELCOMES)
     return _fill(
         template,

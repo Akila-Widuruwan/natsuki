@@ -49,7 +49,20 @@ sexual about minors, and an `18+` reminder.
 **Welcomes new members.** When someone joins the group she greets them by name
 with a warm Sinhala welcome, the site link, and a nudge to say hello. Three
 different greetings rotate so it never looks copy-pasted. Bulk joins are capped
-at three greetings so an alt-account spam wave cannot flood the chat.
+at three greetings so an alt-account spam wave cannot flood the chat. Joins
+are picked up both from the `new_chat_members` service message and from
+`chat_member` updates (join requests / approved joins), with a two-minute
+dedupe so a normal join that arrives both ways is only greeted once.
+
+**The welcome is editable.** Admins run `/setwelcome <text>` in the group or in
+PM to save their own message; placeholders `{mention}` (tags the new member,
+auto-added at the top if you forget), `{name}`, `{chat}`, `{bot_mention}`,
+`{site}`, `{channel}`, `{credit}` are filled in automatically. The text is
+treated as plain text (HTML is escaped) so nobody can break the markup.
+`/welcome` previews the current welcome (custom or default), and
+`/resetwelcome` goes back to the built-in three. The custom template lives in
+`data/natsuki.db`, so it survives restarts and `/reset` and travels with
+`data/`.
 
 **Helps with the site.** She knows every page of AniLanka — watching, searching,
 My List, Google sign-in, the request page, subtitles. Ask `site eke anime ekak
@@ -571,7 +584,9 @@ that is genuinely always-on.
 | `/stats` | *(admin)* usage, quota used today |
 | `/keys` | *(admin)* status of every API key |
 | `/models` | *(admin)* model fallback chain |
-| `/welcome` | *(admin)* preview the welcome message |
+| `/welcome` | *(admin)* preview the welcome message (custom or default) |
+| `/setwelcome <text>` | *(admin)* save a custom welcome message; `{mention}`, `{name}`, `{chat}`, `{bot_mention}`, `{site}`, `{channel}`, `{credit}` are filled in |
+| `/resetwelcome` | *(admin)* drop the custom welcome and use the built-in three again |
 | `/stickers` | *(admin)* sticker pack status |
 | `/subs` | *(admin, PM)* subtitle index status + backfill hint |
 | `/scan` | *(admin, PM)* re-read the subtitle channel for posts the bot missed (`/scan all` = from message #1) |
@@ -620,7 +635,7 @@ needed, 15 scenarios, all should pass.
 | Setting | Default | Notes |
 |---|---|---|
 | `ALLOWED_CHAT_IDS` | empty | whitelist of chats; empty = every chat. **Set this in production.** |
-| `ADMIN_USER_IDS` | empty | who can run `/stats`, `/keys`, `/models`, `/welcome`, `/stickers` |
+| `ADMIN_USER_IDS` | empty | who can run `/stats`, `/keys`, `/models`, `/welcome`, `/setwelcome`, `/resetwelcome`, `/stickers` |
 | `GEMINI_API_KEYS` | — | comma separated, add as many as you like |
 | `GEMINI_MODELS` | 3.5-lite → 3.1-lite → lite-latest → 3.5-flash | fallback order |
 | `GEMINI_THINKING` | `low` | `off` = fastest/cheapest, `default` = let Google decide |
@@ -676,6 +691,7 @@ test_scope.py chat whitelist + admin tests (locked-group behaviour)
 test_trigger.py name-trigger tests (nethuki / nethukii / නෙතුකි, no false hits)
 test_catalog.py site lookup tests (tag, ranking, found/not-found/unreachable)
 test_subtitles.py subtitle channel index + search + send + /scan tests
+test_welcome.py welcome greeting + /setwelcome /resetwelcome tests
 test_webhook.py webhook server tests (secret, routes, update queue)
 webserver.py  the HTTP server used when hosted: /health + the webhook route
 main.py       shim for hosts that insist on running `python main.py`
@@ -693,6 +709,7 @@ python test_scope.py        :: chat lock, no keys needed
 python test_trigger.py      :: name triggers, no keys needed
 python test_catalog.py      :: site lookup logic, no keys or network needed
 python test_subtitles.py    :: subtitle channel index + search + /scan, no keys or network needed
+python test_welcome.py      :: welcome greeting + edit commands, no keys needed
 python test_webhook.py      :: webhook server, no keys needed
 python livetest.py          :: full pipeline, prints her replies
 python livetest.py "ඔයාට කොහොමද"   :: ask one thing

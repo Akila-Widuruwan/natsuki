@@ -143,10 +143,11 @@ def test_no_handler_left_unwrapped() -> None:
         else:
             open_handlers.append(label)
 
-    # /id is open so you can discover a chat id; on_new_members does its own
-    # check so it can say goodbye when added to the wrong group.
-    check("only /id and on_new_members are open", sorted(open_handlers),
-          sorted(["/id", "on_new_members"]))
+    # /id is open so you can discover a chat id; on_new_members and
+    # on_member_status do their own check so they can decline politely when
+    # added to the wrong group.
+    check("only /id and the join handlers are open", sorted(open_handlers),
+          sorted(["/id", "on_new_members", "on_member_status"]))
     check("all other handlers are wrapped", len(wrapped_handlers) >= 12, True)
     commands = {cmd for h in handlers for cmd in (getattr(h, "commands", None) or ())}
     gone = {"set_prefix", "del_prefix", "rename", "set_thumb", "del_thumb"}
